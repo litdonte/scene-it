@@ -15,14 +15,10 @@ pub enum SceneGraphError {
         dest: Id<Scene>,
     },
     /// Moving `scene` under `dest` would create a cycle in the graph.
-    CycleDetected {
-        scene: Id<Scene>,
-        dest: Id<Scene>,
-    },
-    UnknownEdge {
-        src: Id<Scene>,
-        dest: Id<Scene>,
-    },
+    CycleDetected { scene: Id<Scene>, dest: Id<Scene> },
+    /// No edge connects `src` to `dest`, so `dest` cannot be chosen as the
+    /// successor of `src`.
+    UnknownEdge { src: Id<Scene>, dest: Id<Scene> },
 }
 
 /// A directed connection from one scene to another.
@@ -43,35 +39,86 @@ pub struct SceneRemovalDetails {
     pub edges: Vec<Edge>,
     /// Whether the removed scene was a root entry point.
     pub was_root: bool,
+    /// Every successor choice cleared because its edge was removed. This
+    /// includes the removed scene's own choice and any choice that pointed
+    /// at the removed scene.
+    pub successor_updates: Vec<SuccessorUpdateDetails>,
+}
+
+/// A change to a scene's chosen successor.
+///
+/// One shape covers every way a successor can change: set (`previous` is
+/// `None`), replaced (both are `Some`), and cleared (`current` is `None`),
+/// whether it was cleared directly or because the edge it followed was
+/// removed.
+#[derive(Debug, PartialEq, Serialize, Clone)]
+pub struct SuccessorUpdateDetails {
+    /// The scene whose successor changed.
+    pub scene: Id<Scene>,
+    /// The successor after the change, or `None` if it was cleared.
+    pub current: Option<Id<Scene>>,
+    /// The successor before the change, or `None` if there was none.
+    pub previous: Option<Id<Scene>>,
+}
+
+/// An edge that was removed, and the successor choice that went with it.
+///
+/// Returned whenever an edge is removed, so the caller learns about a cleared
+/// successor without having to ask the graph afterward.
+#[derive(Debug, PartialEq, Serialize, Clone)]
+pub struct EdgeRemovalDetails {
+    /// The scene the removed edge started from.
+    pub src: Id<Scene>,
+    /// The scene the removed edge pointed to.
+    pub dest: Id<Scene>,
+    /// The cleared successor choice, if `src` had chosen `dest` as its
+    /// successor.
+    pub successor_update: Option<SuccessorUpdateDetails>,
 }
 
 /// An ordering and relationship model for scenes that expresses what can come next.
 ///
-/// This structure stores only scene relationships (edges and entry points),
-/// not scene content. It supports branching paths, optional transitions,
-/// and alternate story flows.
+/// This structure stores only scene relationships, not scene content: the
+/// edges between scenes, the root entry points, and each scene's chosen
+/// successor. It supports branching paths, optional transitions, and
+/// alternate story flows.
+///
+/// # Edges and successors
+///
+/// Edges record what *could* come next, and a scene may have several. A
+/// successor records what *does* come next. Each scene has at most one, and
+/// it must follow one of that scene's edges.
+///
+/// Because a successor depends on its edge, every edge removal goes through
+/// [`SceneGraph::remove_edge_unchecked`], which clears any successor that
+/// followed the removed edge. No other path removes an edge, so a successor
+/// can never point across an edge that no longer exists.
 ///
 /// # What mutations report
 ///
-/// The graph reports facts, not events. Most mutations return a `bool` saying
-/// whether anything changed; [`SceneGraph::remove_scene`] returns details
-/// because it touches state the caller did not name, and those neighbors
-/// cannot be predicted from the arguments alone.
+/// The graph reports facts, not events. Mutations return a `bool` or an
+/// `Option` saying whether anything changed. When a mutation also changes
+/// state the caller did not name, such as a successor cleared because its
+/// edge went away, or the edges removed along with a scene, it returns
+/// details describing exactly what changed, since the caller cannot predict
+/// them from its own arguments.
 ///
 /// [`Narrative`] owns the update vocabulary and is its only producer. Keeping
 /// it there means the graph has no knowledge of its consumer, and the same
 /// update type can describe changes the graph knows nothing about.
 ///
-/// # bool versus Result
+/// # No-ops versus errors
 ///
 /// The two outcomes are distinct and both are represented:
 ///
-/// - `Ok(false)` means the request was valid and its effect already held.
-///   Adding an existing scene, linking an already-linked pair, removing an
-///   absent edge: nothing to do, nothing to report.
+/// - `Ok(false)` or `Ok(None)` means the request was valid and its effect
+///   already held. Adding an existing scene, linking an already-linked pair,
+///   removing an absent edge, choosing the successor a scene already has:
+///   nothing to do, nothing to report.
 /// - `Err(SceneGraphError)` means the request could not be honored. An
 ///   unrecognized id, a move that would create a cycle, a scene that is not a
-///   child of the parent it is being moved from.
+///   child of the parent it is being moved from, a successor chosen across an
+///   edge that does not exist.
 ///
 /// Nothing is created implicitly to make a request succeed. An id the graph
 /// does not recognize is an error rather than a node to materialize, since
@@ -81,21 +128,22 @@ pub struct SceneRemovalDetails {
 /// become errors there, because a frontend asking to unlink an edge it can see
 /// has a view that has diverged from the engine. That distinction belongs at
 /// the boundary where requests arrive from outside. Inside the graph, no-ops
-/// stay quiet — [`SceneGraph::remove_scene`] calls
-/// [`SceneGraph::remove_edge_unchecked`] in loops where absence is expected,
-/// and a self-loop legitimately visits the same pair twice.
+/// stay quiet. Internal paths call the unchecked helpers where absence is
+/// expected: [`SceneGraph::remove_scene`] removes edges in loops, and a
+/// self-loop legitimately visits the same pair twice.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SceneGraph {
-    /// Adjacency list mapping each scene to its direct successors.
+    /// Adjacency list mapping each scene to every scene its edges point to.
     nodes: HashMap<Id<Scene>, HashSet<Id<Scene>>>,
     /// Scenes that are valid starting points for traversal.
     roots: HashSet<Id<Scene>>,
-    /// One-to-one map of scenes and their direct successor.
+    /// Each scene to at most one chosen next scene.
     successors: HashMap<Id<Scene>, Id<Scene>>,
 }
 
 impl SceneGraph {
-    /// Creates an empty `SceneGraph` with no scenes, edges, or roots.
+    /// Creates an empty `SceneGraph` with no scenes, edges, roots, or
+    /// successors.
     pub fn new() -> Self {
         Self {
             nodes: HashMap::new(),
@@ -122,20 +170,23 @@ impl SceneGraph {
     ///
     /// This operation:
     /// - Removes every edge into or out of the scene
+    /// - Clears every successor choice that followed one of those edges,
+    ///   including the scene's own choice and any choice pointing at it
     /// - Removes the scene from the set of root entry points, if present
     /// - Removes the scene itself
     ///
     /// Returns [`SceneRemovalDetails`] describing what came off with it, so a
-    /// caller patching a rendered graph can drop the node and its connections
-    /// together.
+    /// caller patching a rendered graph can drop the node, its connections,
+    /// and the successor choices they carried together.
     ///
     /// Returns `None` if the scene is not in the graph. A scene that was
-    /// present but isolated returns `Some` with an empty edge list.
+    /// present but isolated returns `Some` with empty lists.
     pub fn remove_scene(&mut self, scene_id: Id<Scene>) -> Option<SceneRemovalDetails> {
         let mut deleted_edges = Vec::new();
         let mut removal_details = SceneRemovalDetails {
             edges: vec![],
             was_root: false,
+            successor_updates: vec![],
         };
 
         // Outgoing
@@ -166,7 +217,18 @@ impl SceneGraph {
                 .filter_map(|src| self.remove_edge_unchecked(*src, scene_id)),
         );
 
-        removal_details.edges = deleted_edges;
+        removal_details.edges = deleted_edges
+            .iter()
+            .map(|e| Edge {
+                src: e.src,
+                dest: e.dest,
+            })
+            .collect();
+        removal_details.successor_updates = deleted_edges
+            .iter()
+            .cloned()
+            .filter_map(|e| e.successor_update)
+            .collect();
 
         // Remove from roots, if exists
         if self.roots.remove(&scene_id) {
@@ -188,28 +250,30 @@ impl SceneGraph {
     /// - `src`: The current parent.
     /// - `dest`: The new parent.
     ///
+    /// Returns `Ok(Some(..))` when `src` had chosen `scene` as its successor.
+    /// Removing that edge clears the choice, and the details describe it.
+    /// Returns `Ok(None)` when no successor choice was affected.
+    ///
     /// # Errors
     /// Returns `SceneGraphError::UnknownScene` if `scene`, `src`, or `dest`
     /// is not present in the graph.
     /// Returns `SceneGraphError::InvalidMove` if `scene` is not a child of `src`.
     /// Returns `SceneGraphError::CycleDetected` if the move would create a cycle.
-    /// On any failure the graph is left unchanged.
+    /// On any failure the graph is left unchanged, successor choices included.
     pub fn move_scene(
         &mut self,
         scene: Id<Scene>,
         src: Id<Scene>,
         dest: Id<Scene>,
-    ) -> Result<(), SceneGraphError> {
+    ) -> Result<Option<SuccessorUpdateDetails>, SceneGraphError> {
         // Verify each node exists in the graph
         for s in [scene, src, dest] {
-            if !self.nodes.contains_key(&s) {
-                return Err(SceneGraphError::UnknownScene(s));
-            }
+            self.verify_scene_exists(s)?;
         }
 
-        if self.remove_edge_unchecked(src, scene).is_none() {
+        let Some(edge_removal_details) = self.remove_edge_unchecked(src, scene) else {
             return Err(SceneGraphError::InvalidMove { scene, src, dest });
-        }
+        };
 
         // Argument order matters. This asks whether dest is reachable from scene.
         // The move adds dest -> scene, so a forward path from scene back to dest
@@ -221,6 +285,10 @@ impl SceneGraph {
                 edges.insert(scene);
             }
 
+            if edge_removal_details.successor_update.is_some() {
+                self.set_successor_unchecked(src, scene);
+            }
+
             return Err(SceneGraphError::CycleDetected { scene, dest });
         }
 
@@ -228,7 +296,7 @@ impl SceneGraph {
             edges.insert(scene);
         }
 
-        Ok(())
+        Ok(edge_removal_details.successor_update)
     }
 
     /// Marks a scene as a root (entry point) in the `SceneGraph`.
@@ -242,9 +310,7 @@ impl SceneGraph {
     /// graph. Roots are never created implicitly: an unrecognized id means the
     /// caller's view of the graph has diverged, which is worth surfacing.
     pub fn add_root(&mut self, scene_id: Id<Scene>) -> Result<bool, SceneGraphError> {
-        if !self.nodes.contains_key(&scene_id) {
-            return Err(SceneGraphError::UnknownScene(scene_id));
-        }
+        self.verify_scene_exists(scene_id)?;
 
         if self.roots.insert(scene_id) {
             return Ok(true);
@@ -263,9 +329,7 @@ impl SceneGraph {
     /// Returns `SceneGraphError::UnknownScene` if the scene is not in the
     /// graph.
     pub fn remove_root(&mut self, scene_id: Id<Scene>) -> Result<bool, SceneGraphError> {
-        if !self.nodes.contains_key(&scene_id) {
-            return Err(SceneGraphError::UnknownScene(scene_id));
-        }
+        self.verify_scene_exists(scene_id)?;
 
         if self.roots.remove(&scene_id) {
             return Ok(true);
@@ -286,13 +350,8 @@ impl SceneGraph {
     /// Returns `SceneGraphError::UnknownScene` if either `src` or `dest` is
     /// not in the graph. Neither is created implicitly.
     pub fn add_edge(&mut self, src: Id<Scene>, dest: Id<Scene>) -> Result<bool, SceneGraphError> {
-        if !self.nodes.contains_key(&src) {
-            return Err(SceneGraphError::UnknownScene(src));
-        }
-
-        if !self.nodes.contains_key(&dest) {
-            return Err(SceneGraphError::UnknownScene(dest));
-        }
+        self.verify_scene_exists(src)?;
+        self.verify_scene_exists(dest)?;
 
         if self.nodes.get_mut(&src).is_some_and(|e| e.insert(dest)) {
             return Ok(true);
@@ -310,78 +369,156 @@ impl SceneGraph {
     /// This is useful for removing optional paths or revising story flow
     /// while keeping both scenes available elsewhere in the graph.
     ///
+    /// Returns [`EdgeRemovalDetails`] describing the removed edge and any
+    /// successor choice cleared with it. Returns `Ok(None)` if both scenes
+    /// exist but no edge connects them, since nothing changed.
+    ///
     /// # Errors
     ///
     /// Returns `SceneGraphError::UnknownScene` if either `src` or `dest` is
-    /// not in the graph. Returns `Ok(false)` if both exist but no edge
-    /// connects them, since nothing changed.
+    /// not in the graph.
     pub fn remove_edge(
         &mut self,
         src: Id<Scene>,
         dest: Id<Scene>,
-    ) -> Result<bool, SceneGraphError> {
-        if !self.nodes.contains_key(&src) {
-            return Err(SceneGraphError::UnknownScene(src));
-        }
+    ) -> Result<Option<EdgeRemovalDetails>, SceneGraphError> {
+        self.verify_scene_exists(src)?;
+        self.verify_scene_exists(dest)?;
 
-        if !self.nodes.contains_key(&dest) {
-            return Err(SceneGraphError::UnknownScene(dest));
-        }
-
-        if self.remove_edge_unchecked(src, dest).is_some() {
-            return Ok(true);
-        }
-
-        Ok(false)
+        Ok(self.remove_edge_unchecked(src, dest))
     }
 
     /// Removes the edge from `src` to `dest` without validating that either
     /// scene exists in the graph.
     ///
+    /// Every edge removal in the graph goes through this function. If `src`
+    /// had chosen `dest` as its successor, the choice is cleared here, which
+    /// is what keeps a successor from outliving its edge.
+    ///
     /// Called from [`SceneGraph::remove_scene`], where the ids come from the
-    /// graph's own adjacency data and absence is expected — a self-loop visits
+    /// graph's own adjacency data and absence is expected: a self-loop visits
     /// the same pair twice, and the second call legitimately finds nothing.
-    fn remove_edge_unchecked(&mut self, src: Id<Scene>, dest: Id<Scene>) -> Option<Edge> {
+    fn remove_edge_unchecked(
+        &mut self,
+        src: Id<Scene>,
+        dest: Id<Scene>,
+    ) -> Option<EdgeRemovalDetails> {
         if self.nodes.get_mut(&src).is_some_and(|e| e.remove(&dest)) {
             // Check if the edge exists in the successors map
             if let Some(destination) = self.successor_of(src)
                 && dest == destination
             {
-                self.clear_successor(src);
+                return Some(EdgeRemovalDetails {
+                    src,
+                    dest,
+                    successor_update: self.clear_successor_unchecked(src),
+                });
             }
 
-            return Some(Edge { src, dest });
+            return Some(EdgeRemovalDetails {
+                src,
+                dest,
+                successor_update: None,
+            });
         }
 
         None
     }
 
+    /// Chooses `dest` as the scene that comes next after `src`.
+    ///
+    /// Replaces any existing choice for `src`. Returns `Ok(None)` if `dest`
+    /// was already the successor of `src`, since nothing changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns `SceneGraphError::UnknownScene` if either `src` or `dest` is
+    /// not in the graph.
+    ///
+    /// Returns `SceneGraphError::UnknownEdge` if no edge connects `src` to
+    /// `dest`. A successor can only be chosen from the scenes that could
+    /// come next.
     pub fn set_successor(
         &mut self,
         src: Id<Scene>,
         dest: Id<Scene>,
-    ) -> Result<(), SceneGraphError> {
+    ) -> Result<Option<SuccessorUpdateDetails>, SceneGraphError> {
+        self.verify_scene_exists(src)?;
+        self.verify_scene_exists(dest)?;
+
         if let Some(edges) = self.nodes.get(&src)
             && !edges.contains(&dest)
         {
             return Err(SceneGraphError::UnknownEdge { src, dest });
         }
 
-        self.successors.insert(src, dest);
-
-        Ok(())
+        Ok(self.set_successor_unchecked(src, dest))
     }
 
-    pub fn clear_successor(&mut self, src: Id<Scene>) -> Option<Id<Scene>> {
-        self.successors.remove(&src)
+    /// Records `dest` as the successor of `src` without validating that the
+    /// scenes or the edge between them exist.
+    ///
+    /// Called from the rollback in [`SceneGraph::move_scene`], where the edge
+    /// has just been restored.
+    fn set_successor_unchecked(
+        &mut self,
+        src: Id<Scene>,
+        dest: Id<Scene>,
+    ) -> Option<SuccessorUpdateDetails> {
+        let previous = self.successors.insert(src, dest);
+        if previous != Some(dest) {
+            return Some(SuccessorUpdateDetails {
+                scene: src,
+                current: Some(dest),
+                previous,
+            });
+        }
+
+        None
     }
 
+    /// Clears the chosen successor of `src`, making it the end of the draft.
+    ///
+    /// Returns `Ok(None)` if `src` had no successor, since nothing changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns `SceneGraphError::UnknownScene` if `src` is not in the graph.
+    pub fn clear_successor(
+        &mut self,
+        src: Id<Scene>,
+    ) -> Result<Option<SuccessorUpdateDetails>, SceneGraphError> {
+        self.verify_scene_exists(src)?;
+
+        Ok(self.clear_successor_unchecked(src))
+    }
+
+    /// Clears the chosen successor of `src` without validating that it exists.
+    ///
+    /// Called from [`SceneGraph::remove_edge_unchecked`] when the removed edge
+    /// is the one the successor followed.
+    fn clear_successor_unchecked(&mut self, src: Id<Scene>) -> Option<SuccessorUpdateDetails> {
+        if let Some(previous) = self.successors.remove(&src) {
+            return Some(SuccessorUpdateDetails {
+                scene: src,
+                current: None,
+                previous: Some(previous),
+            });
+        }
+
+        None
+    }
+
+    /// Returns the scene chosen to come next after `scene`, or `None` if no
+    /// successor has been chosen or `scene` is not in the graph.
     pub fn successor_of(&self, scene: Id<Scene>) -> Option<Id<Scene>> {
         self.successors.get(&scene).cloned()
     }
 
-    /// Returns an iterator over all scenes that are direct successors of
-    /// `scene_id` — every scene that could come next.
+    /// Returns an iterator over every scene that could come next after
+    /// `scene_id`, meaning every scene its edges point to.
+    ///
+    /// For the one scene chosen to come next, see [`SceneGraph::successor_of`].
     pub fn next_scenes(&self, scene_id: Id<Scene>) -> impl Iterator<Item = Id<Scene>> {
         self.nodes
             .get(&scene_id)
@@ -469,6 +606,10 @@ impl SceneGraph {
         false
     }
 
+    /// Returns `SceneGraphError::UnknownScene` if `scene` is not in the graph.
+    ///
+    /// Shared by every public method that validates its arguments, so `?`
+    /// keeps each check to one line.
     fn verify_scene_exists(&self, scene: Id<Scene>) -> Result<(), SceneGraphError> {
         if !self.nodes.contains_key(&scene) {
             return Err(SceneGraphError::UnknownScene(scene));
@@ -482,7 +623,10 @@ impl SceneGraph {
 mod tests {
     use crate::models::{
         Id, Scene,
-        scene_graph::{Edge, SceneGraph, SceneGraphError, SceneRemovalDetails},
+        scene_graph::{
+            Edge, EdgeRemovalDetails, SceneGraph, SceneGraphError, SceneRemovalDetails,
+            SuccessorUpdateDetails,
+        },
     };
 
     fn generate_test_components() -> (SceneGraph, Vec<Id<Scene>>) {
@@ -543,7 +687,8 @@ mod tests {
                         dest: scene_ids[1]
                     }
                 ],
-                was_root: false
+                was_root: false,
+                successor_updates: Vec::new()
             }
         );
         assert!(!graph.nodes.contains_key(&scene_to_remove))
@@ -763,8 +908,12 @@ mod tests {
         // ACT
         let response = graph.remove_edge(scene_ids[0], scene_ids[1]);
         //ASSERT
-        assert!(response.is_ok());
-        assert!(response.unwrap());
+        assert!(response.is_ok_and(|erd| erd
+            == Some(EdgeRemovalDetails {
+                src: scene_ids[0],
+                dest: scene_ids[1],
+                successor_update: None
+            })));
     }
 
     #[test]
@@ -774,8 +923,7 @@ mod tests {
         // ACT
         let response = graph.remove_edge(scene_ids[0], scene_ids[2]);
         //ASSERT
-        assert!(response.is_ok());
-        assert!(!response.unwrap());
+        assert!(response.is_ok_and(|erd| erd == None));
     }
 
     #[test]
@@ -795,5 +943,186 @@ mod tests {
             invalid_dest_response,
             Err(SceneGraphError::UnknownScene(random_id))
         )
+    }
+
+    #[test]
+    fn test_adding_valid_scene_as_successor() {
+        // Arrange
+        let (mut graph, scene_ids) = generate_test_components();
+        // Act
+        let result = graph
+            .set_successor(scene_ids[0], scene_ids[1])
+            .expect("Scene 1 to set Scene 2 as a its successor");
+        // Assert
+        assert!(result.is_some_and(|sud| sud
+            == SuccessorUpdateDetails {
+                scene: scene_ids[0],
+                current: Some(scene_ids[1]),
+                previous: None
+            }));
+        assert_eq!(graph.successor_of(scene_ids[0]).unwrap(), scene_ids[1]);
+    }
+
+    #[test]
+    fn test_adding_pre_existing_successor_as_successor() {
+        // Arrange
+        let (mut graph, scene_ids) = generate_test_components();
+        // Act
+        let first_attempt = graph
+            .set_successor(scene_ids[0], scene_ids[1])
+            .expect("Scene 1 to set Scene 2 as a its successor");
+        let second_attempt = graph
+            .set_successor(scene_ids[0], scene_ids[1])
+            .expect("Scene 1 to set Scene 2 as a its successor");
+        // Assert
+        assert!(first_attempt.is_some());
+        assert!(second_attempt.is_none());
+        assert_eq!(graph.successor_of(scene_ids[0]).unwrap(), scene_ids[1]);
+    }
+
+    #[test]
+    fn test_adding_new_successor_as_successor_overwrites_existing() {
+        // Arrange
+        let (mut graph, scene_ids) = generate_test_components();
+        // Act
+        graph.add_edge(scene_ids[0], scene_ids[2]).unwrap();
+        let first_attempt = graph
+            .set_successor(scene_ids[0], scene_ids[1])
+            .expect("Scene 1 to set Scene 2 as a its successor");
+        // Assert
+        assert!(first_attempt.is_some());
+        assert_eq!(graph.successor_of(scene_ids[0]).unwrap(), scene_ids[1]);
+
+        let second_attempt = graph
+            .set_successor(scene_ids[0], scene_ids[2])
+            .expect("Scene 1 to set Scene 2 as a its successor");
+        assert!(second_attempt.is_some());
+        assert_eq!(graph.successor_of(scene_ids[0]).unwrap(), scene_ids[2]);
+    }
+
+    #[test]
+    fn test_choosing_a_successor_from_a_non_existent_edge_returns_error() {
+        // Arrange
+        let (mut graph, scene_ids) = generate_test_components();
+        // Act
+        let result = graph.set_successor(scene_ids[0], scene_ids[2]);
+        // Assert
+        assert!(result.is_err_and(|e| e
+            == SceneGraphError::UnknownEdge {
+                src: scene_ids[0],
+                dest: scene_ids[2]
+            }));
+
+        assert!(graph.successor_of(scene_ids[0]).is_none());
+    }
+
+    #[test]
+    fn test_unknown_scene_as_successor_returns_error() {
+        // Arrange
+        let (mut graph, scene_ids) = generate_test_components();
+        let random_scene = Scene::new();
+        // Act
+        let rand_src = graph.set_successor(random_scene.id(), scene_ids[0]);
+        let rand_dest = graph.set_successor(scene_ids[1], random_scene.id());
+        // Assert
+        assert!(rand_src.is_err_and(|e| e == SceneGraphError::UnknownScene(random_scene.id())));
+        assert!(rand_dest.is_err_and(|e| e == SceneGraphError::UnknownScene(random_scene.id())));
+    }
+
+    #[test]
+    fn test_clearing_a_successor_works() {
+        // Arrange
+        let (mut graph, scene_ids) = generate_test_components();
+        let _ = graph
+            .set_successor(scene_ids[0], scene_ids[1])
+            .expect("successfully add scene 1 as a successor to scene 2");
+        // Act
+        let first_attempt = graph.clear_successor(scene_ids[0]);
+        let second_attempt = graph.clear_successor(scene_ids[0]);
+        // Assert
+        assert!(first_attempt.is_ok_and(|sud| sud.is_some()));
+        assert!(second_attempt.is_ok_and(|sud| sud.is_none()));
+    }
+
+    #[test]
+    fn test_removing_edge_clears_successor() {
+        // Arrange
+        let (mut graph, scene_ids) = generate_test_components();
+        let _ = graph.set_successor(scene_ids[0], scene_ids[1]);
+        // Act
+        let removal = graph.remove_edge(scene_ids[0], scene_ids[1]);
+        // Assert
+        assert!(removal.is_ok_and(|erd| erd
+            == Some(EdgeRemovalDetails {
+                src: scene_ids[0],
+                dest: scene_ids[1],
+                successor_update: Some(SuccessorUpdateDetails {
+                    scene: scene_ids[0],
+                    current: None,
+                    previous: Some(scene_ids[1])
+                })
+            })))
+    }
+
+    #[test]
+    fn test_removing_scene_clears_it_as_a_successor() {
+        // Arrange
+        let (mut graph, scene_ids) = generate_test_components();
+        let _ = graph.set_successor(scene_ids[0], scene_ids[1]);
+        // Act
+        let remove_result = graph.remove_scene(scene_ids[1]);
+        // Assert
+        assert!(graph.successor_of(scene_ids[0]).is_none());
+        assert!(remove_result.is_some_and(|srd| srd.successor_updates
+            == vec![SuccessorUpdateDetails {
+                scene: scene_ids[0],
+                current: None,
+                previous: Some(scene_ids[1])
+            }]))
+    }
+
+    #[test]
+    fn test_removing_scene_removes_it_as_successor_key() {
+        // Arrange
+        let (mut graph, scene_ids) = generate_test_components();
+        let _ = graph.set_successor(scene_ids[1], scene_ids[2]);
+        // Act
+        graph.remove_scene(scene_ids[1]);
+        // Assert
+        assert!(graph.successor_of(scene_ids[1]).is_none())
+    }
+
+    #[test]
+    fn test_moving_scene_clears_parents_successor_choice() {
+        // Arrange
+        let (mut graph, scene_ids) = generate_test_components();
+        let _ = graph.set_successor(scene_ids[1], scene_ids[2]);
+        // Act
+        let move_result = graph.move_scene(scene_ids[2], scene_ids[1], scene_ids[0]);
+        // Assert
+        assert!(move_result.is_ok());
+        assert!(graph.successor_of(scene_ids[1]).is_none());
+    }
+
+    #[test]
+    fn test_a_rejected_move_changes_nothing() {
+        // Arrange
+        let (mut graph, scene_ids) = generate_test_components();
+        let _ = graph.set_successor(scene_ids[0], scene_ids[1]);
+        // Act
+        let move_result = graph.move_scene(scene_ids[1], scene_ids[0], scene_ids[2]);
+        // Assert
+        assert!(move_result.is_err());
+        assert!(
+            graph
+                .next_scenes(scene_ids[0])
+                .collect::<Vec<_>>()
+                .contains(&scene_ids[1])
+        );
+        assert!(
+            graph
+                .successor_of(scene_ids[0])
+                .is_some_and(|id| id == scene_ids[1])
+        );
     }
 }
