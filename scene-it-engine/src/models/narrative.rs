@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::models::{
     HasMetadata, Id, Scene,
-    scene_graph::{SceneGraph, SceneGraphError, SceneRemovalDetails},
+    scene_graph::{SceneGraph, SceneGraphError, SceneRemovalDetails, SuccessorUpdateDetails},
 };
 
 /// Errors that can occur while mutating or querying a [`Narrative`].
@@ -47,21 +47,33 @@ impl From<SceneGraphError> for NarrativeError {
 pub enum NarrativeUpdate {
     /// A scene was added to the narrative, with no edges and no root status.
     SceneAdded(Id<Scene>),
-    /// A scene was removed, along with everything listed in the details.
+    /// A scene was removed, along with the edges, root status, and successor
+    /// choices listed in the details.
     SceneRemoved {
         scene: Id<Scene>,
         details: SceneRemovalDetails,
     },
     /// A scene moved from being a child of `src` to being a child of `dest`.
+    ///
+    /// `successor_update` is set when `src` had chosen `scene` as its
+    /// successor. That choice is cleared, since its edge no longer exists.
     SceneMoved {
         scene: Id<Scene>,
         src: Id<Scene>,
         dest: Id<Scene>,
+        successor_update: Option<SuccessorUpdateDetails>,
     },
     /// A directed link from `src` to `dest` was created.
     ScenesLinked { src: Id<Scene>, dest: Id<Scene> },
     /// A directed link from `src` to `dest` was removed.
-    ScenesUnlinked { src: Id<Scene>, dest: Id<Scene> },
+    ///
+    /// `successor_update` is set when `src` had chosen `dest` as its
+    /// successor. That choice is cleared along with the link.
+    ScenesUnlinked {
+        src: Id<Scene>,
+        dest: Id<Scene>,
+        successor_update: Option<SuccessorUpdateDetails>,
+    },
     /// A scene was marked as a root entry point.
     SceneSetAsRoot(Id<Scene>),
     /// A scene was unmarked as a root entry point.
@@ -81,7 +93,7 @@ pub enum NarrativeUpdate {
 ///
 /// A request whose effect already holds is an error here rather than a quiet
 /// no-op. Every ID a caller holds originated from this engine, so an ID that
-/// does not resolve — or an edge that is not there — means the caller's view
+/// does not resolve, or an edge that is not there, means the caller's view
 /// has diverged, which is worth surfacing.
 #[derive(Debug, Serialize, Deserialize, Default)]
 pub struct Narrative {
@@ -125,11 +137,13 @@ impl Narrative {
     /// Coordinates a deletion across both layers:
     ///
     /// - The scene is removed from the scene bank
-    /// - The scene, every edge into or out of it, and its root status are
-    ///   removed from the [`SceneGraph`]
+    /// - The scene, every edge into or out of it, its root status, and every
+    ///   successor choice that followed one of those edges are removed from
+    ///   the [`SceneGraph`]
     ///
     /// The returned [`SceneRemovalDetails`] carries what came off with it, so a
-    /// consumer can drop the node and its connections in one operation.
+    /// consumer can drop the node, its connections, and the successor choices
+    /// they carried in one operation.
     ///
     /// # Errors
     ///
@@ -258,7 +272,9 @@ impl Narrative {
     /// Removes the directed link from `src` to `dest`.
     ///
     /// Disconnects `dest` as a possible next scene after `src`, leaving both
-    /// scenes and their other connections in place.
+    /// scenes and their other connections in place. If `src` had chosen `dest`
+    /// as its successor, that choice is cleared too, and the returned update
+    /// reports it.
     ///
     /// # Errors
     ///
@@ -282,19 +298,25 @@ impl Narrative {
         src: Id<Scene>,
         dest: Id<Scene>,
     ) -> Result<NarrativeUpdate, NarrativeError> {
-        if !self.graph.remove_edge(src, dest)? {
+        let Some(result) = self.graph.remove_edge(src, dest)? else {
             return Err(NarrativeError::UnknownEdge { src, dest });
-        }
+        };
 
         self.touch(src);
         self.touch(dest);
 
-        Ok(NarrativeUpdate::ScenesUnlinked { src, dest })
+        Ok(NarrativeUpdate::ScenesUnlinked {
+            src,
+            dest,
+            successor_update: result.successor_update,
+        })
     }
 
     /// Moves a scene from one parent to another.
     ///
-    /// Changes structure only; no scene content is modified.
+    /// Changes structure only; no scene content is modified. If `src` had
+    /// chosen `scene` as its successor, that choice is cleared, since the edge
+    /// it followed is gone, and the returned update reports it.
     ///
     /// # Errors
     ///
@@ -312,11 +334,16 @@ impl Narrative {
         src: Id<Scene>,
         dest: Id<Scene>,
     ) -> Result<NarrativeUpdate, NarrativeError> {
-        self.graph.move_scene(scene, src, dest)?;
+        let updates = self.graph.move_scene(scene, src, dest)?;
         self.touch(scene);
         self.touch(src);
         self.touch(dest);
-        Ok(NarrativeUpdate::SceneMoved { scene, src, dest })
+        Ok(NarrativeUpdate::SceneMoved {
+            scene,
+            src,
+            dest,
+            successor_update: updates,
+        })
     }
 
     /// Marks a scene as modified.
