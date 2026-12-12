@@ -38,7 +38,7 @@ impl Author {
     }
 
     pub fn id(&self) -> Id<Self> {
-        self.id.clone()
+        self.id
     }
 
     pub fn name(&self) -> &str {
