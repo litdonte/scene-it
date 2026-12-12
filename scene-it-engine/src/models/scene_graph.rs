@@ -312,11 +312,7 @@ impl SceneGraph {
     pub fn add_root(&mut self, scene_id: Id<Scene>) -> Result<bool, SceneGraphError> {
         self.verify_scene_exists(scene_id)?;
 
-        if self.roots.insert(scene_id) {
-            return Ok(true);
-        }
-
-        Ok(false)
+        Ok(self.roots.insert(scene_id))
     }
 
     /// Unmarks a scene as a root (entry point) in the `SceneGraph`.
@@ -331,11 +327,7 @@ impl SceneGraph {
     pub fn remove_root(&mut self, scene_id: Id<Scene>) -> Result<bool, SceneGraphError> {
         self.verify_scene_exists(scene_id)?;
 
-        if self.roots.remove(&scene_id) {
-            return Ok(true);
-        }
-
-        Ok(false)
+        Ok(self.roots.remove(&scene_id))
     }
 
     /// Adds a directed edge from `src` to `dest`, representing a possible next
@@ -353,11 +345,7 @@ impl SceneGraph {
         self.verify_scene_exists(src)?;
         self.verify_scene_exists(dest)?;
 
-        if self.nodes.get_mut(&src).is_some_and(|e| e.insert(dest)) {
-            return Ok(true);
-        }
-
-        Ok(false)
+        Ok(self.nodes.get_mut(&src).is_some_and(|e| e.insert(dest)))
     }
 
     /// Removes a directed edge from one scene to another.

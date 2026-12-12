@@ -31,7 +31,7 @@ impl SceneVariant {
     }
 
     pub fn id(&self) -> Id<Self> {
-        self.id.clone()
+        self.id
     }
 
     pub fn summary(&self) -> &Summary {
@@ -60,7 +60,7 @@ impl Scene {
     }
 
     pub fn id(&self) -> Id<Self> {
-        self.id.clone()
+        self.id
     }
 
     pub fn summary(&self) -> Summary {

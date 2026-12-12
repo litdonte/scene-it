@@ -11,7 +11,7 @@ mod title;
 
 pub use {
     metadata::HasMetadata,
-    scene::{Scene, SceneVariant},
+    scene::{Scene},
 };
 
 use serde::{Deserialize, Serialize};
