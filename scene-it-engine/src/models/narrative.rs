@@ -13,7 +13,7 @@ pub enum NarrativeError {
     /// A lower-level [`SceneGraphError`] occurred while updating the scene graph.
     ///
     /// Only graph errors with no narrative equivalent arrive here: an invalid
-    /// move or a detected cycle. Unknown scenes and missing edges are mapped
+    /// move, or a link or move that would create a cycle. Unknown scenes and missing edges are mapped
     /// to [`NarrativeError::UnknownScene`] and [`NarrativeError::UnknownEdge`],
     /// so a consumer handles each in one place whichever layer detected it.
     Graph(SceneGraphError),
@@ -280,9 +280,14 @@ impl Narrative {
     /// Returns [`NarrativeError::ScenesAlreadyLinked`] if the edge already
     /// exists.
     ///
+    /// Returns [`NarrativeError::Graph`] with [`SceneGraphError::CycleDetected`]
+    /// if the link would create a loop, meaning `dest` can already reach
+    /// `src`. This includes linking a scene to itself.
+    ///
     /// # Side Effects
     ///
-    /// Touches metadata for both scenes.
+    /// Touches metadata for both scenes. Nothing is touched if the link is
+    /// refused.
     pub fn link_scenes(
         &mut self,
         src: Id<Scene>,
@@ -644,5 +649,23 @@ mod tests {
         );
         assert_eq!(scene_a_pre_update_version, scene_a_post_update_version);
         assert_eq!(scene_b_pre_update_version, scene_b_post_update_version);
+    }
+
+    #[test]
+    fn test_linking_a_scene_that_creates_a_cycle_returns_an_error() {
+        // Arrange
+        let (mut narrative, scene_ids) = generate_narrative();
+        // Act
+        let res = narrative.link_scenes(scene_ids[1], scene_ids[0]);
+        // Assert
+        assert_eq!(
+            res,
+            Err(NarrativeError::Graph(
+                crate::models::scene_graph::SceneGraphError::CycleDetected {
+                    from: scene_ids[1],
+                    to: scene_ids[0]
+                }
+            ))
+        );
     }
 }

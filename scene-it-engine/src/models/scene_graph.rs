@@ -14,8 +14,13 @@ pub enum SceneGraphError {
         src: Id<Scene>,
         dest: Id<Scene>,
     },
-    /// Moving `scene` under `dest` would create a cycle in the graph.
-    CycleDetected { scene: Id<Scene>, dest: Id<Scene> },
+    /// Adding an edge from `from` to `to` would create a cycle, because a path
+    /// from `to` back to `from` already exists.
+    ///
+    /// Returned by [`SceneGraph::add_edge`] for the edge it was asked to add,
+    /// and by [`SceneGraph::move_scene`] for the edge the move would have added
+    /// (from the new parent to the moved scene).
+    CycleDetected { from: Id<Scene>, to: Id<Scene> },
     /// No edge connects `src` to `dest`, so `dest` cannot be chosen as the
     /// successor of `src`.
     UnknownEdge { src: Id<Scene>, dest: Id<Scene> },
@@ -94,6 +99,14 @@ pub struct EdgeRemovalDetails {
 /// followed the removed edge. No other path removes an edge, so a successor
 /// can never point across an edge that no longer exists.
 ///
+/// # No cycles
+///
+/// The graph never contains a loop. [`SceneGraph::add_edge`] and
+/// [`SceneGraph::move_scene`] are the only ways an edge enters the graph, and
+/// both refuse an edge that would close one. Since every successor follows an
+/// edge, successors can never form a loop either, so a walk that follows them
+/// from any scene always ends.
+///
 /// # What mutations report
 ///
 /// The graph reports facts, not events. Mutations return a `bool` or an
@@ -116,9 +129,9 @@ pub struct EdgeRemovalDetails {
 ///   removing an absent edge, choosing the successor a scene already has:
 ///   nothing to do, nothing to report.
 /// - `Err(SceneGraphError)` means the request could not be honored. An
-///   unrecognized id, a move that would create a cycle, a scene that is not a
-///   child of the parent it is being moved from, a successor chosen across an
-///   edge that does not exist.
+///   unrecognized id, an edge or move that would create a cycle, a scene that
+///   is not a child of the parent it is being moved from, a successor chosen
+///   across an edge that does not exist.
 ///
 /// Nothing is created implicitly to make a request succeed. An id the graph
 /// does not recognize is an error rather than a node to materialize, since
@@ -275,11 +288,11 @@ impl SceneGraph {
             return Err(SceneGraphError::InvalidMove { scene, src, dest });
         };
 
-        // Argument order matters. This asks whether dest is reachable from scene.
-        // The move adds dest -> scene, so a forward path from scene back to dest
-        // would close a loop. The reverse question (is scene reachable from dest)
-        // only detects a redundant path, which is legal.
-        if self.is_descendant(scene, dest) {
+        // The move adds dest -> scene. If a path already leads from scene to
+        // dest, that new edge would close a loop. A path the other way, from
+        // dest to scene, is only a second route to the same scene, which is
+        // allowed.
+        if self.has_path(scene, dest) {
             // Getting the edges for the source should always return as Some
             if let Some(edges) = self.nodes.get_mut(&src) {
                 edges.insert(scene);
@@ -289,7 +302,10 @@ impl SceneGraph {
                 self.set_successor_unchecked(src, scene);
             }
 
-            return Err(SceneGraphError::CycleDetected { scene, dest });
+            return Err(SceneGraphError::CycleDetected {
+                from: dest,
+                to: scene,
+            });
         }
 
         if let Some(edges) = self.nodes.get_mut(&dest) {
@@ -341,9 +357,22 @@ impl SceneGraph {
     ///
     /// Returns `SceneGraphError::UnknownScene` if either `src` or `dest` is
     /// not in the graph. Neither is created implicitly.
+    ///
+    /// Returns `SceneGraphError::CycleDetected` if a path from `dest` back to
+    /// `src` already exists, since the new edge would close a loop. This
+    /// includes an edge from a scene to itself. A second path to a scene that
+    /// is already reachable is not a loop and is allowed. The graph is left
+    /// unchanged on any error.
     pub fn add_edge(&mut self, src: Id<Scene>, dest: Id<Scene>) -> Result<bool, SceneGraphError> {
         self.verify_scene_exists(src)?;
         self.verify_scene_exists(dest)?;
+
+        if self.has_path(dest, src) {
+            return Err(SceneGraphError::CycleDetected {
+                from: src,
+                to: dest,
+            });
+        }
 
         Ok(self.nodes.get_mut(&src).is_some_and(|e| e.insert(dest)))
     }
@@ -556,31 +585,27 @@ impl SceneGraph {
         order.into_iter()
     }
 
-    /// Determines whether `target` is reachable from `start` in the scene graph.
+    /// Returns `true` if a path of one or more edges leads from `from` to `to`,
+    /// or if `from` and `to` are the same scene.
     ///
-    /// Performs a depth-first traversal beginning at `start`, following
-    /// outgoing edges to check whether `target` appears anywhere downstream.
-    /// Used to prevent cycles when moving scenes, and to reason about
-    /// ancestor and descendant relationships.
+    /// Walks forward from `from`, following outgoing edges, and stops as soon
+    /// as it reaches `to`.
     ///
-    /// # Parameters
-    /// - `start`: The scene from which traversal begins.
-    /// - `target`: The scene being checked for reachability.
-    ///
-    /// # Returns
-    /// - `true` if `target` is a descendant of `start`
-    /// - `false` if no path exists from `start` to `target`
+    /// Used to prevent cycles. Before an edge from X to Y is added, the
+    /// question is `has_path(Y, X)`: if Y can already reach X, the new edge
+    /// would close a loop. Because a scene always "reaches" itself, the same
+    /// check also refuses an edge from a scene to itself.
     ///
     /// # Notes
-    /// - The traversal short-circuits as soon as `target` is found.
-    /// - Visited scenes are tracked to avoid infinite loops in cyclic graphs.
+    /// - Visited scenes are tracked, so the walk ends even if the graph were
+    ///   ever to contain a loop.
     /// - This method does not mutate the graph.
-    fn is_descendant(&self, start: Id<Scene>, target: Id<Scene>) -> bool {
+    fn has_path(&self, from: Id<Scene>, to: Id<Scene>) -> bool {
         let mut visited = HashSet::new();
-        let mut stack = vec![start];
+        let mut stack = vec![from];
 
         while let Some(node) = stack.pop() {
-            if node == target {
+            if node == to {
                 return true;
             }
 
@@ -703,8 +728,8 @@ mod tests {
         assert_eq!(
             response,
             Err(SceneGraphError::CycleDetected {
-                scene: scene_ids[1],
-                dest: scene_ids[2]
+                from: scene_ids[2],
+                to: scene_ids[1]
             })
         );
     }
@@ -719,8 +744,8 @@ mod tests {
         assert_eq!(
             response,
             Err(SceneGraphError::CycleDetected {
-                scene: scene_ids[1],
-                dest: scene_ids[2]
+                from: scene_ids[2],
+                to: scene_ids[1]
             })
         );
         assert!(
@@ -886,6 +911,66 @@ mod tests {
         assert_eq!(
             invalid_dest_response,
             Err(SceneGraphError::UnknownScene(random_id))
+        )
+    }
+
+    #[test]
+    fn test_add_an_edge_that_creates_a_cycle_returns_an_error() {
+        // Arrange
+        let (mut graph, scene_ids) = generate_test_components();
+        // Act
+        let res = graph.add_edge(scene_ids[2], scene_ids[0]);
+        // Assert
+        assert_eq!(
+            res,
+            Err(SceneGraphError::CycleDetected {
+                from: scene_ids[2],
+                to: scene_ids[0]
+            })
+        );
+        assert!(
+            // Assert the edge was never created
+            graph
+                .nodes
+                .get(&scene_ids[2])
+                .unwrap()
+                .get(&scene_ids[0])
+                .is_none()
+        )
+    }
+
+    #[test]
+    fn test_add_an_edge_to_itself_returns_an_error() {
+        // Arrange
+        let (mut graph, scene_ids) = generate_test_components();
+        // Act
+        let res = graph.add_edge(scene_ids[0], scene_ids[0]);
+        // Assert
+        assert_eq!(
+            res,
+            Err(SceneGraphError::CycleDetected {
+                from: scene_ids[0],
+                to: scene_ids[0]
+            })
+        );
+    }
+
+    #[test]
+    fn test_adding_a_nonlooping_secondary_edge_works() {
+        // Arrange
+        let (mut graph, scene_ids) = generate_test_components();
+        // Act
+        let res = graph.add_edge(scene_ids[0], scene_ids[2]);
+        // Assert
+        assert_eq!(res, Ok(true));
+        assert!(
+            // Assert the edge was created
+            graph
+                .nodes
+                .get(&scene_ids[0])
+                .unwrap()
+                .get(&scene_ids[2])
+                .is_some()
         )
     }
 
