@@ -11,12 +11,19 @@ use crate::models::{
 #[derive(Debug, Serialize, PartialEq)]
 pub enum NarrativeError {
     /// A lower-level [`SceneGraphError`] occurred while updating the scene graph.
+    ///
+    /// Only graph errors with no narrative equivalent arrive here: an invalid
+    /// move or a detected cycle. Unknown scenes and missing edges are mapped
+    /// to [`NarrativeError::UnknownScene`] and [`NarrativeError::UnknownEdge`],
+    /// so a consumer handles each in one place whichever layer detected it.
     Graph(SceneGraphError),
     /// The referenced scene does not exist in the narrative.
     UnknownScene(Id<Scene>),
-    /// No edge connects the two scenes.
+    /// No edge connects `src` to `dest`.
     ///
-    /// The graph treats removing an absent edge as a no-op. Here it means the
+    /// Returned when unlinking an edge that is not there, and when choosing
+    /// `dest` as the successor of `src` without an edge between them. The
+    /// graph treats removing an absent edge as a no-op; here it means the
     /// caller asked to remove an edge it believed existed, so its view has
     /// diverged from the engine.
     UnknownEdge { src: Id<Scene>, dest: Id<Scene> },
@@ -34,11 +41,27 @@ pub enum NarrativeError {
     /// It means the narrative's own state is no longer trustworthy, so a
     /// consumer should reload rather than retry.
     InconsistentState(Id<Scene>),
+    /// `successor` is already the chosen successor of `scene`.
+    ///
+    /// The graph treats this as a no-op. Here it means the caller asked for a
+    /// change it believed was needed, so its view has diverged from the engine.
+    SuccessorAlreadySet {
+        scene: Id<Scene>,
+        successor: Id<Scene>,
+    },
+    /// The scene has no chosen successor to clear.
+    NoSuccessor(Id<Scene>),
 }
 
 impl From<SceneGraphError> for NarrativeError {
     fn from(value: SceneGraphError) -> Self {
-        NarrativeError::Graph(value)
+        match value {
+            SceneGraphError::UnknownEdge { src, dest } => NarrativeError::UnknownEdge { src, dest },
+            SceneGraphError::UnknownScene(id) => NarrativeError::UnknownScene(id),
+            SceneGraphError::InvalidMove { .. } | SceneGraphError::CycleDetected { .. } => {
+                NarrativeError::Graph(value)
+            }
+        }
     }
 }
 
@@ -78,13 +101,19 @@ pub enum NarrativeUpdate {
     SceneSetAsRoot(Id<Scene>),
     /// A scene was unmarked as a root entry point.
     SceneRemovedAsRoot(Id<Scene>),
+    /// A scene's chosen successor was set, replaced, or cleared.
+    ///
+    /// The details carry both the previous and current successor, so a
+    /// consumer can drop the old choice and show the new one.
+    SuccessorChanged(SuccessorUpdateDetails),
 }
 
 /// The set of scenes and their relationships that make up a story.
 ///
 /// A `Narrative` combines scene data (the `scenes` bank) with a [`SceneGraph`]
-/// that tracks ordering, branching, and entry points, keeping the two in sync
-/// as scenes are added, removed, linked, and reordered.
+/// that tracks ordering, branching, entry points, and each scene's chosen
+/// successor, keeping the two in sync as scenes are added, removed, linked,
+/// and reordered.
 ///
 /// The graph stores only scene IDs and cannot reach scene data, so every
 /// mutation here coordinates both: the graph reports whether anything changed,
@@ -187,8 +216,8 @@ impl Narrative {
     ///
     /// # Errors
     ///
-    /// Returns [`NarrativeError::Graph`] with [`SceneGraphError::UnknownScene`]
-    /// if the scene is not in the graph.
+    /// Returns [`NarrativeError::UnknownScene`] if the scene is not in the
+    /// graph.
     ///
     /// Returns [`NarrativeError::RootAlreadyExists`] if the scene is already
     /// registered as a root.
@@ -245,8 +274,8 @@ impl Narrative {
     ///
     /// # Errors
     ///
-    /// Returns [`NarrativeError::Graph`] with [`SceneGraphError::UnknownScene`]
-    /// if either scene is not in the graph.
+    /// Returns [`NarrativeError::UnknownScene`] if either scene is not in the
+    /// graph.
     ///
     /// Returns [`NarrativeError::ScenesAlreadyLinked`] if the edge already
     /// exists.
@@ -278,8 +307,8 @@ impl Narrative {
     ///
     /// # Errors
     ///
-    /// Returns [`NarrativeError::Graph`] with [`SceneGraphError::UnknownScene`]
-    /// if either scene is not in the graph.
+    /// Returns [`NarrativeError::UnknownScene`] if either scene is not in the
+    /// graph.
     ///
     /// Returns [`NarrativeError::UnknownEdge`] if both exist but no edge
     /// connects them.
@@ -320,10 +349,14 @@ impl Narrative {
     ///
     /// # Errors
     ///
+    /// Returns [`NarrativeError::UnknownScene`] if any of the three scenes is
+    /// not in the graph.
+    ///
     /// Returns [`NarrativeError::Graph`] wrapping the underlying
-    /// [`SceneGraphError`] if any of the three scenes is unknown, if `scene`
-    /// is not a child of `src`, or if the move would create a cycle. The graph
-    /// is left unchanged on any of those.
+    /// [`SceneGraphError`] if `scene` is not a child of `src`, or if the move
+    /// would create a cycle.
+    ///
+    /// The graph is left unchanged on any error, successor choices included.
     ///
     /// # Side Effects
     ///
@@ -346,6 +379,66 @@ impl Narrative {
         })
     }
 
+    /// Chooses `dest` as the scene that comes next after `src`.
+    ///
+    /// Replaces any existing choice for `src`. The returned update carries the
+    /// previous successor, if there was one, so a consumer can drop it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NarrativeError::UnknownScene`] if either scene is not in the
+    /// graph.
+    ///
+    /// Returns [`NarrativeError::UnknownEdge`] if no edge connects `src` to
+    /// `dest`. A successor can only be chosen from the scenes that could come
+    /// next.
+    ///
+    /// Returns [`NarrativeError::SuccessorAlreadySet`] if `dest` is already
+    /// the successor of `src`.
+    ///
+    /// # Side Effects
+    ///
+    /// Touches metadata for `src` only. Choosing a successor changes the
+    /// structure of the scene that made the choice, not the scene it chose.
+    pub fn set_successor(
+        &mut self,
+        src: Id<Scene>,
+        dest: Id<Scene>,
+    ) -> Result<NarrativeUpdate, NarrativeError> {
+        if let Some(update) = self.graph.set_successor(src, dest)? {
+            self.touch(src);
+            return Ok(NarrativeUpdate::SuccessorChanged(update));
+        }
+        Err(NarrativeError::SuccessorAlreadySet {
+            scene: src,
+            successor: dest,
+        })
+    }
+
+    /// Clears the chosen successor of `src`, making it the end of the draft.
+    ///
+    /// The edge to the former successor stays in place; only the choice is
+    /// removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NarrativeError::UnknownScene`] if `src` is not in the graph.
+    ///
+    /// Returns [`NarrativeError::NoSuccessor`] if `src` has no successor to
+    /// clear.
+    ///
+    /// # Side Effects
+    ///
+    /// Touches metadata for `src` only.
+    pub fn clear_successor(&mut self, src: Id<Scene>) -> Result<NarrativeUpdate, NarrativeError> {
+        if let Some(update) = self.graph.clear_successor(src)? {
+            self.touch(src);
+            return Ok(NarrativeUpdate::SuccessorChanged(update));
+        }
+
+        Err(NarrativeError::NoSuccessor(src))
+    }
+
     /// Marks a scene as modified.
     ///
     /// Silently does nothing if the scene is not in the bank. Callers that
@@ -354,5 +447,202 @@ impl Narrative {
         if let Some(s) = self.scenes.get_mut(&scene) {
             s.touch();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::models::{
+        HasMetadata, Id, Scene,
+        narrative::{Narrative, NarrativeError, NarrativeUpdate},
+        scene_graph::SuccessorUpdateDetails,
+    };
+
+    fn generate_narrative() -> (Narrative, Vec<Id<Scene>>) {
+        let mut narrative = Narrative::default();
+        let mut scene_ids = Vec::with_capacity(3);
+
+        // Add scenes to narrative
+        for _ in 0..3 {
+            let scene = Scene::new();
+            scene_ids.push(scene.id());
+            narrative
+                .add_scene(scene)
+                .expect("failed to add scene to narrative");
+        }
+
+        // Link scenes (A -> B -> C)
+        for i in 0..2 {
+            narrative
+                .link_scenes(scene_ids[i], scene_ids[i + 1])
+                .expect("failed to link scenes in narrative generator");
+        }
+
+        (narrative, scene_ids)
+    }
+
+    fn version_of(narrative: &Narrative, scene: Id<Scene>) -> u32 {
+        let scene = narrative.scenes.get(&scene).unwrap();
+        scene.metadata().version
+    }
+
+    #[test]
+    fn test_choosing_a_successor_returns_a_successor_changed_update() {
+        // Arrange
+        let (mut narrative, scene_ids) = generate_narrative();
+        // Act
+        let res = narrative.set_successor(scene_ids[0], scene_ids[1]);
+        // Assert
+        assert_eq!(
+            res,
+            Ok(NarrativeUpdate::SuccessorChanged(SuccessorUpdateDetails {
+                scene: scene_ids[0],
+                current: Some(scene_ids[1]),
+                previous: None
+            }))
+        )
+    }
+
+    #[test]
+    fn test_replacing_a_successor_with_a_valid_scene_returns_a_successor_update() {
+        // Arrange
+        let (mut narrative, scene_ids) = generate_narrative();
+        narrative
+            .link_scenes(scene_ids[0], scene_ids[2])
+            .expect("failed to link scene A -> scene C");
+        narrative
+            .set_successor(scene_ids[0], scene_ids[1])
+            .expect("failed to set scene B as a successor to scene A");
+        // Act
+        let res = narrative.set_successor(scene_ids[0], scene_ids[2]);
+        // Assert
+        assert_eq!(
+            res,
+            Ok(NarrativeUpdate::SuccessorChanged(SuccessorUpdateDetails {
+                scene: scene_ids[0],
+                current: Some(scene_ids[2]),
+                previous: Some(scene_ids[1])
+            }))
+        )
+    }
+
+    #[test]
+    fn test_choosing_a_preexisting_successor_returns_an_error() {
+        // Arrange
+        let (mut narrative, scene_ids) = generate_narrative();
+        narrative
+            .set_successor(scene_ids[0], scene_ids[1])
+            .expect("failed to set scene B as a successor to scene A");
+        // Act
+        let res = narrative.set_successor(scene_ids[0], scene_ids[1]);
+        // Assert
+        assert_eq!(
+            res,
+            Err(NarrativeError::SuccessorAlreadySet {
+                scene: scene_ids[0],
+                successor: scene_ids[1]
+            })
+        )
+    }
+
+    #[test]
+    fn test_choosing_a_successor_across_a_missing_edge_returns_an_error() {
+        // Arrange
+        let (mut narrative, scene_ids) = generate_narrative();
+        // Act
+        let res = narrative.set_successor(scene_ids[0], scene_ids[2]);
+        // Assert
+        assert_eq!(
+            res,
+            Err(NarrativeError::UnknownEdge {
+                src: scene_ids[0],
+                dest: scene_ids[2]
+            })
+        )
+    }
+
+    #[test]
+    fn test_using_an_unknown_scene_returns_an_error() {
+        // Arrange
+        let (mut narrative, scene_ids) = generate_narrative();
+        let scene = Scene::new();
+        // Act
+        let res1 = narrative.set_successor(scene_ids[0], scene.id());
+        let res2 = narrative.set_successor(scene.id(), scene_ids[0]);
+        // Assert
+        assert_eq!(res1, Err(NarrativeError::UnknownScene(scene.id())));
+        assert_eq!(res2, Err(NarrativeError::UnknownScene(scene.id())));
+    }
+
+    #[test]
+    fn test_clearing_a_successor_returns_a_successor_update() {
+        // Arrange
+        let (mut narrative, scene_ids) = generate_narrative();
+        narrative
+            .set_successor(scene_ids[0], scene_ids[1])
+            .expect("failed to set scene B as successor to scene A");
+        // Act
+        let res = narrative.clear_successor(scene_ids[0]);
+        // Assert
+        assert_eq!(
+            res,
+            Ok(NarrativeUpdate::SuccessorChanged(SuccessorUpdateDetails {
+                scene: scene_ids[0],
+                current: None,
+                previous: Some(scene_ids[1])
+            }))
+        );
+    }
+
+    #[test]
+    fn test_clearing_a_successor_that_is_not_set_returns_an_error() {
+        // Arrange
+        let (mut narrative, scene_ids) = generate_narrative();
+        // Act
+        let res = narrative.clear_successor(scene_ids[0]);
+        // Assert
+        assert_eq!(res, Err(NarrativeError::NoSuccessor(scene_ids[0])));
+    }
+
+    #[test]
+    fn test_only_the_source_scene_metadata_is_updated_when_successor_is_set() {
+        // Arrange
+        let (mut narrative, scene_ids) = generate_narrative();
+        let scene_a_pre_update_version = version_of(&narrative, scene_ids[0]);
+        let scene_b_pre_update_version = version_of(&narrative, scene_ids[1]);
+        // Act
+        narrative
+            .set_successor(scene_ids[0], scene_ids[1])
+            .expect("failed to set scene B as successor to scene A");
+        let scene_a_post_update_version = version_of(&narrative, scene_ids[0]);
+        let scene_b_post_update_version = version_of(&narrative, scene_ids[1]);
+        // Assert
+        assert_eq!(scene_a_post_update_version, scene_a_pre_update_version + 1);
+        assert_eq!(scene_b_pre_update_version, scene_b_post_update_version);
+    }
+
+    #[test]
+    fn test_a_failed_request_does_not_update_metadata() {
+        // Arrange
+        let (mut narrative, scene_ids) = generate_narrative();
+        narrative
+            .set_successor(scene_ids[0], scene_ids[1])
+            .expect("failed to set scene B as successor to scene A");
+        let scene_a_pre_update_version = version_of(&narrative, scene_ids[0]);
+        let scene_b_pre_update_version = version_of(&narrative, scene_ids[1]);
+        // Act
+        let res = narrative.set_successor(scene_ids[0], scene_ids[1]);
+        let scene_a_post_update_version = version_of(&narrative, scene_ids[0]);
+        let scene_b_post_update_version = version_of(&narrative, scene_ids[1]);
+        // Assert
+        assert_eq!(
+            res,
+            Err(NarrativeError::SuccessorAlreadySet {
+                scene: scene_ids[0],
+                successor: scene_ids[1]
+            })
+        );
+        assert_eq!(scene_a_pre_update_version, scene_a_post_update_version);
+        assert_eq!(scene_b_pre_update_version, scene_b_post_update_version);
     }
 }
