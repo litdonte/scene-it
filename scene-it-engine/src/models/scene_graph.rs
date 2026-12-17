@@ -20,10 +20,17 @@ pub enum SceneGraphError {
     /// Returned by [`SceneGraph::add_edge`] for the edge it was asked to add,
     /// and by [`SceneGraph::move_scene`] for the edge the move would have added
     /// (from the new parent to the moved scene).
-    CycleDetected { from: Id<Scene>, to: Id<Scene> },
+    CycleDetected {
+        from: Id<Scene>,
+        to: Id<Scene>,
+    },
     /// No edge connects `src` to `dest`, so `dest` cannot be chosen as the
     /// successor of `src`.
-    UnknownEdge { src: Id<Scene>, dest: Id<Scene> },
+    UnknownEdge {
+        src: Id<Scene>,
+        dest: Id<Scene>,
+    },
+    NotARoot(Id<Scene>),
 }
 
 /// A directed connection from one scene to another.
@@ -585,6 +592,23 @@ impl SceneGraph {
         order.into_iter()
     }
 
+    pub fn draft_order(&self, mut root: Id<Scene>) -> Result<Vec<Id<Scene>>, SceneGraphError> {
+        self.verify_scene_exists(root)?;
+
+        if !self.roots.contains(&root) {
+            return Err(SceneGraphError::NotARoot(root));
+        }
+
+        let mut draft_order = vec![root];
+
+        while let Some(successor) = self.successor_of(root) {
+            draft_order.push(successor);
+            root = successor;
+        }
+
+        Ok(draft_order)
+    }
+
     /// Returns `true` if a path of one or more edges leads from `from` to `to`,
     /// or if `from` and `to` are the same scene.
     ///
@@ -638,7 +662,7 @@ mod tests {
         Id, Scene,
         scene_graph::{
             Edge, EdgeRemovalDetails, SceneGraph, SceneGraphError, SceneRemovalDetails,
-            SuccessorUpdateDetails,
+            SuccessorUpdateDetails, tests,
         },
     };
 
@@ -1197,5 +1221,79 @@ mod tests {
                 .successor_of(scene_ids[0])
                 .is_some_and(|id| id == scene_ids[1])
         );
+    }
+
+    #[test]
+    fn test_draft_order_follows_successor() {
+        // Arrange
+        let (mut graph, scene_ids) = generate_test_components();
+        // Act
+        graph.set_successor_unchecked(scene_ids[0], scene_ids[1]);
+        graph.set_successor_unchecked(scene_ids[1], scene_ids[2]);
+        // Assert
+        assert_eq!(
+            graph.draft_order(scene_ids[0]),
+            Ok(vec![scene_ids[0], scene_ids[1], scene_ids[2]])
+        )
+    }
+
+    #[test]
+    fn test_a_root_with_no_successor_only_returns_the_root() {
+        // Arrange
+        let (graph, scene_ids) = generate_test_components();
+        // Assert
+        assert_eq!(graph.draft_order(scene_ids[0]), Ok(vec![scene_ids[0]]))
+    }
+
+    #[test]
+    fn test_draft_order_stops_where_successors_stop() {
+        // Arrange
+        let (mut graph, scene_ids) = generate_test_components();
+        // Act
+        graph.set_successor_unchecked(scene_ids[0], scene_ids[1]);
+        // Assert
+        assert_eq!(
+            graph.draft_order(scene_ids[0]),
+            Ok(vec![scene_ids[0], scene_ids[1]])
+        )
+    }
+
+    #[test]
+    fn test_unchosen_branches_are_skipped_when_building_draft_order() {
+        // Arrange
+        let (mut graph, scene_ids) = generate_test_components();
+        graph
+            .add_edge(scene_ids[0], scene_ids[2])
+            .expect("failed to add edge from A -> C");
+        // Act
+        graph.set_successor_unchecked(scene_ids[0], scene_ids[2]);
+        // Assert
+        assert_eq!(
+            graph.draft_order(scene_ids[0]),
+            Ok(vec![scene_ids[0], scene_ids[2]])
+        )
+    }
+
+    #[test]
+    fn test_building_a_draft_with_a_scene_not_set_as_root_returns_error() {
+        // Arrange
+        let (graph, scene_ids) = generate_test_components();
+        // Assert
+        assert_eq!(
+            graph.draft_order(scene_ids[1]),
+            Err(SceneGraphError::NotARoot(scene_ids[1]))
+        )
+    }
+
+    #[test]
+    fn test_building_a_draft_with_an_invalid_root_returns_an_error() {
+        // Arrange
+        let (graph, _) = generate_test_components();
+        let new_scene = Scene::new();
+        // Assert
+        assert_eq!(
+            graph.draft_order(new_scene.id()),
+            Err(SceneGraphError::UnknownScene(new_scene.id()))
+        )
     }
 }
