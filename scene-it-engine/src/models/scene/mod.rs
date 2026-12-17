@@ -1,43 +1,13 @@
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+use serde::{Deserialize, Serialize};
+
 use crate::models::{
-    Id,
-    metadata::{HasMetadata, Metadata},
-    scene_element::{SceneElement, SceneHeading},
-    summary::Summary,
+    HasMetadata, Id, metadata::Metadata, scene::variant::SceneVariant, summary::Summary,
 };
 
-#[derive(Debug, PartialEq, Eq, Clone, Serialize, Deserialize)]
-pub struct SceneVariant {
-    id: Id<Self>,
-    heading: Option<SceneHeading>,
-    elements: Vec<SceneElement>,
-    summary: Summary,
-    next: Option<Id<SceneVariant>>,
-    metadata: Metadata,
-}
-
-impl SceneVariant {
-    pub fn new() -> Self {
-        Self {
-            id: Id::new(),
-            heading: None,
-            elements: Vec::new(),
-            summary: Summary::default(),
-            next: None,
-            metadata: Metadata::new(),
-        }
-    }
-
-    pub fn id(&self) -> Id<Self> {
-        self.id
-    }
-
-    pub fn summary(&self) -> &Summary {
-        &self.summary
-    }
-}
+mod draft;
+mod variant;
 
 #[derive(Debug, PartialEq, Eq, Clone, Serialize, Deserialize)]
 pub struct Scene {
