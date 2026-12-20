@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::models::{
     HasMetadata, Id, Scene,
+    scene::DraftedScene,
     scene_graph::{SceneGraph, SceneGraphError, SceneRemovalDetails, SuccessorUpdateDetails},
 };
 
@@ -13,9 +14,11 @@ pub enum NarrativeError {
     /// A lower-level [`SceneGraphError`] occurred while updating the scene graph.
     ///
     /// Only graph errors with no narrative equivalent arrive here: an invalid
-    /// move, or a link or move that would create a cycle. Unknown scenes and missing edges are mapped
-    /// to [`NarrativeError::UnknownScene`] and [`NarrativeError::UnknownEdge`],
-    /// so a consumer handles each in one place whichever layer detected it.
+    /// move, or a link or move that would create a cycle. Unknown scenes,
+    /// missing edges, and non-root draft starts are mapped to
+    /// [`NarrativeError::UnknownScene`], [`NarrativeError::UnknownEdge`], and
+    /// [`NarrativeError::NotARoot`], so a consumer handles each in one place
+    /// whichever layer detected it.
     Graph(SceneGraphError),
     /// The referenced scene does not exist in the narrative.
     UnknownScene(Id<Scene>),
@@ -35,6 +38,11 @@ pub enum NarrativeError {
     RootAlreadyExists(Id<Scene>),
     /// The scene is not currently registered as a root entry point.
     RootAlreadyRemoved(Id<Scene>),
+    /// A draft was requested from a scene that is not a root entry point.
+    ///
+    /// A draft is always the full story from an entry point, so it can only
+    /// start at a root.
+    NotARoot(Id<Scene>),
     /// The scene bank and the scene graph disagree about this scene.
     ///
     /// Unlike the other variants, this does not mean the request was invalid.
@@ -57,6 +65,7 @@ impl From<SceneGraphError> for NarrativeError {
     fn from(value: SceneGraphError) -> Self {
         match value {
             SceneGraphError::UnknownEdge { src, dest } => NarrativeError::UnknownEdge { src, dest },
+            SceneGraphError::NotARoot(id) => NarrativeError::NotARoot(id),
             SceneGraphError::UnknownScene(id) => NarrativeError::UnknownScene(id),
             SceneGraphError::InvalidMove { .. } | SceneGraphError::CycleDetected { .. } => {
                 NarrativeError::Graph(value)
@@ -113,7 +122,8 @@ pub enum NarrativeUpdate {
 /// A `Narrative` combines scene data (the `scenes` bank) with a [`SceneGraph`]
 /// that tracks ordering, branching, entry points, and each scene's chosen
 /// successor, keeping the two in sync as scenes are added, removed, linked,
-/// and reordered.
+/// and reordered. It also builds drafts: the story from a root to its end,
+/// using each scene's active variant.
 ///
 /// The graph stores only scene IDs and cannot reach scene data, so every
 /// mutation here coordinates both: the graph reports whether anything changed,
@@ -444,6 +454,59 @@ impl Narrative {
         Err(NarrativeError::NoSuccessor(src))
     }
 
+    /// Builds the draft that starts at `root`.
+    ///
+    /// Follows each scene's chosen successor from `root` until a scene has
+    /// none, and returns one [`DraftedScene`] per scene in that order, built
+    /// from the scene's active variant. Edges that are not chosen successors
+    /// are ignored.
+    ///
+    /// The walk always ends, since the scene graph cannot contain a loop.
+    ///
+    /// The draft is a snapshot. Each [`DraftedScene`] owns copies of what it
+    /// needs, so the draft can be exported, sent to a consumer, or kept while
+    /// the narrative goes on changing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NarrativeError::UnknownScene`] if `root` is not in the graph.
+    ///
+    /// Returns [`NarrativeError::NotARoot`] if `root` is not a root entry
+    /// point.
+    ///
+    /// Returns [`NarrativeError::InconsistentState`] if a scene in the draft
+    /// is in the graph but missing from the bank, or if its active variant is
+    /// missing from the scene.
+    ///
+    /// # Side Effects
+    ///
+    /// None. Building a draft touches no metadata and returns no update.
+    pub fn draft(&self, root: Id<Scene>) -> Result<Vec<DraftedScene>, NarrativeError> {
+        let order = self.graph.draft_order(root)?;
+
+        order
+            .into_iter()
+            .map(|scene_id| {
+                let scene = self
+                    .scenes
+                    .get(&scene_id)
+                    .ok_or(NarrativeError::InconsistentState(scene_id))?;
+                let active_variant_id = scene.active_variant();
+                let active_variant = scene
+                    .variants()
+                    .get(&active_variant_id)
+                    .ok_or(NarrativeError::InconsistentState(scene_id))?;
+
+                Ok(DraftedScene::new(
+                    scene_id,
+                    active_variant_id,
+                    active_variant.heading(),
+                    active_variant.elements(),
+                ))
+            })
+            .collect()
+    }
+
     /// Marks a scene as modified.
     ///
     /// Silently does nothing if the scene is not in the bank. Callers that
@@ -462,6 +525,11 @@ mod tests {
         narrative::{Narrative, NarrativeError, NarrativeUpdate},
         scene_graph::SuccessorUpdateDetails,
     };
+
+    fn version_of(narrative: &Narrative, scene: Id<Scene>) -> u32 {
+        let scene = narrative.scenes.get(&scene).unwrap();
+        scene.metadata().version
+    }
 
     fn generate_narrative() -> (Narrative, Vec<Id<Scene>>) {
         let mut narrative = Narrative::default();
@@ -486,9 +554,20 @@ mod tests {
         (narrative, scene_ids)
     }
 
-    fn version_of(narrative: &Narrative, scene: Id<Scene>) -> u32 {
-        let scene = narrative.scenes.get(&scene).unwrap();
-        scene.metadata().version
+    fn generate_narrative_with_draft_path() -> (Narrative, Vec<Id<Scene>>) {
+        let (mut narrative, scene_ids) = generate_narrative();
+
+        narrative
+            .set_scene_as_root(scene_ids[0])
+            .expect("failed to set scene A as root");
+        narrative
+            .set_successor(scene_ids[0], scene_ids[1])
+            .expect("failed to set scene B as successor to scene A");
+        narrative
+            .set_successor(scene_ids[1], scene_ids[2])
+            .expect("failed to set scene C as successor to scene B");
+
+        (narrative, scene_ids)
     }
 
     #[test]
@@ -667,5 +746,64 @@ mod tests {
                 }
             ))
         );
+    }
+
+    #[test]
+    fn test_draft_follows_successors_and_uses_active_variants() {
+        // Arrange
+        let (narrative, scene_ids) = generate_narrative_with_draft_path();
+        // Act
+        let draft = narrative
+            .draft(scene_ids[0])
+            .expect("failed to build draft from scene A");
+        // Assert
+        let drafted_ids: Vec<_> = draft.iter().map(|entry| entry.scene_id()).collect();
+        assert_eq!(drafted_ids, scene_ids);
+
+        for entry in &draft {
+            let scene = narrative.scenes.get(&entry.scene_id()).unwrap();
+            assert_eq!(entry.variant_id(), scene.active_variant());
+        }
+    }
+
+    #[test]
+    fn test_building_a_draft_does_not_update_metadata() {
+        // Arrange
+        let (narrative, scene_ids) = generate_narrative_with_draft_path();
+        let versions_before: Vec<_> = scene_ids
+            .iter()
+            .map(|id| version_of(&narrative, *id))
+            .collect();
+        // Act
+        narrative
+            .draft(scene_ids[0])
+            .expect("failed to build draft from scene A");
+        let versions_after: Vec<_> = scene_ids
+            .iter()
+            .map(|id| version_of(&narrative, *id))
+            .collect();
+        // Assert
+        assert_eq!(versions_before, versions_after);
+    }
+
+    #[test]
+    fn test_drafting_with_a_scene_missing_from_the_bank_returns_an_error() {
+        // Arrange
+        let (mut narrative, scene_ids) = generate_narrative_with_draft_path();
+        narrative.scenes.remove(&scene_ids[1]);
+        // Act
+        let res = narrative.draft(scene_ids[0]);
+        // Assert
+        assert_eq!(res, Err(NarrativeError::InconsistentState(scene_ids[1])));
+    }
+
+    #[test]
+    fn test_drafting_from_a_scene_that_is_not_a_root_returns_an_error() {
+        // Arrange
+        let (narrative, scene_ids) = generate_narrative_with_draft_path();
+        // Act
+        let res = narrative.draft(scene_ids[1]);
+        // Assert
+        assert_eq!(res, Err(NarrativeError::NotARoot(scene_ids[1])));
     }
 }
