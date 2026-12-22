@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::models::{
     HasMetadata, Id, Scene,
-    scene::DraftedScene,
+    scene::{DraftedScene, SceneVariant},
     scene_graph::{SceneGraph, SceneGraphError, SceneRemovalDetails, SuccessorUpdateDetails},
 };
 
@@ -34,6 +34,16 @@ pub enum NarrativeError {
     ScenesAlreadyLinked { src: Id<Scene>, dest: Id<Scene> },
     /// A scene with this ID has already been added to the narrative.
     SceneAlreadyExists(Id<Scene>),
+    /// A newly created variant's ID is already used by another variant of the
+    /// scene.
+    ///
+    /// The narrative creates variant IDs itself, so a caller cannot cause
+    /// this. It means a freshly generated ID collided with an existing one,
+    /// which should never happen in practice. Nothing was changed and the
+    /// narrative's state is still trustworthy, so unlike
+    /// [`NarrativeError::InconsistentState`], a consumer can simply retry. A
+    /// retry generates a new ID.
+    SceneVariantAlreadyExists(Id<SceneVariant>),
     /// The scene is already registered as a root entry point.
     RootAlreadyExists(Id<Scene>),
     /// The scene is not currently registered as a root entry point.
@@ -115,6 +125,14 @@ pub enum NarrativeUpdate {
     /// The details carry both the previous and current successor, so a
     /// consumer can drop the old choice and show the new one.
     SuccessorChanged(SuccessorUpdateDetails),
+    /// An empty variant was added to `scene`.
+    ///
+    /// The scene's active variant is unchanged, so drafts are unaffected
+    /// until the writer chooses the new variant.
+    SceneVariantAdded {
+        scene: Id<Scene>,
+        variant: Id<SceneVariant>,
+    },
 }
 
 /// The set of scenes and their relationships that make up a story.
@@ -122,8 +140,8 @@ pub enum NarrativeUpdate {
 /// A `Narrative` combines scene data (the `scenes` bank) with a [`SceneGraph`]
 /// that tracks ordering, branching, entry points, and each scene's chosen
 /// successor, keeping the two in sync as scenes are added, removed, linked,
-/// and reordered. It also builds drafts: the story from a root to its end,
-/// using each scene's active variant.
+/// and reordered. It also manages each scene's variants and builds drafts:
+/// the story from a root to its end, using each scene's active variant.
 ///
 /// The graph stores only scene IDs and cannot reach scene data, so every
 /// mutation here coordinates both: the graph reports whether anything changed,
@@ -507,6 +525,48 @@ impl Narrative {
             .collect()
     }
 
+    /// Adds a new, empty variant to a scene.
+    ///
+    /// The variant has no heading and no elements, and the narrative creates
+    /// its ID. The scene's active variant does not change, so existing drafts
+    /// read the same as before. The returned update carries the new variant's
+    /// ID, which is how a caller learns it.
+    ///
+    /// Only the scene bank changes. The scene graph tracks scenes, not
+    /// variants, so it is not involved.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NarrativeError::UnknownScene`] if the scene is not in the
+    /// narrative.
+    ///
+    /// Returns [`NarrativeError::SceneVariantAlreadyExists`] if the generated
+    /// ID collides with an existing variant. Nothing is changed, and retrying
+    /// is safe.
+    ///
+    /// # Side Effects
+    ///
+    /// Touches the scene's metadata. Nothing is touched if the request fails.
+    pub fn add_variant(&mut self, scene_id: Id<Scene>) -> Result<NarrativeUpdate, NarrativeError> {
+        let Some(scene) = self.scenes.get_mut(&scene_id) else {
+            return Err(NarrativeError::UnknownScene(scene_id));
+        };
+
+        let variant = SceneVariant::new();
+        let variant_id = variant.id();
+
+        if !scene.add_variant(variant) {
+            return Err(NarrativeError::SceneVariantAlreadyExists(variant_id));
+        }
+
+        scene.touch();
+
+        Ok(NarrativeUpdate::SceneVariantAdded {
+            scene: scene_id,
+            variant: variant_id,
+        })
+    }
+
     /// Marks a scene as modified.
     ///
     /// Silently does nothing if the scene is not in the bank. Callers that
@@ -523,6 +583,7 @@ mod tests {
     use crate::models::{
         HasMetadata, Id, Scene,
         narrative::{Narrative, NarrativeError, NarrativeUpdate},
+        scene::SceneVariant,
         scene_graph::SuccessorUpdateDetails,
     };
 
@@ -805,5 +866,71 @@ mod tests {
         let res = narrative.draft(scene_ids[1]);
         // Assert
         assert_eq!(res, Err(NarrativeError::NotARoot(scene_ids[1])));
+    }
+
+    #[test]
+    fn test_adding_a_scene_variant_works() {
+        // Arrange
+        let (mut narrative, scene_ids) = generate_narrative();
+        let original_active = narrative
+            .scenes
+            .get(&scene_ids[0])
+            .unwrap()
+            .active_variant();
+        // Act
+        let update = narrative.add_variant(scene_ids[0]).unwrap();
+        // Assert
+        let new_variant_id = match update {
+            NarrativeUpdate::SceneVariantAdded { scene, variant } => {
+                assert_eq!(scene, scene_ids[0]);
+                variant
+            }
+            other => panic!("expected SceneVariantAdded, got {other:?}"),
+        };
+
+        let scene = narrative.scenes.get(&scene_ids[0]).unwrap();
+        assert_eq!(scene.variants().len(), 2);
+        assert!(scene.has_variant(&new_variant_id));
+        assert_ne!(new_variant_id, original_active);
+        assert_eq!(scene.active_variant(), original_active);
+
+        let new_variant = &scene.variants()[&new_variant_id];
+        assert!(new_variant.heading().is_none());
+        assert!(new_variant.elements().is_empty());
+    }
+
+    #[test]
+    fn test_metadata_is_updated_when_new_variant_is_added() {
+        // Arrange
+        let (mut narrative, scene_ids) = generate_narrative();
+        let original_version = version_of(&narrative, scene_ids[0]);
+        // Act
+        narrative.add_variant(scene_ids[0]).unwrap();
+        // Assert
+        let scene = narrative.scenes.get(&scene_ids[0]).unwrap();
+        assert_eq!(original_version + 1, scene.metadata().version);
+    }
+
+    #[test]
+    fn test_adding_a_variant_to_an_unknown_scene_returns_an_error() {
+        // Arrange
+        let (mut narrative, _) = generate_narrative();
+        let new_scene = Scene::new();
+        // Act
+        let res = narrative.add_variant(new_scene.id());
+        // Assert
+        assert_eq!(res, Err(NarrativeError::UnknownScene(new_scene.id())));
+    }
+
+    #[test]
+    fn test_adding_a_variant_does_not_affect_draft_output() {
+        // Arrange
+        let (mut narrative, scene_ids) = generate_narrative_with_draft_path();
+        let original_draft = narrative.draft(scene_ids[0]).unwrap();
+        // Act
+        narrative.add_variant(scene_ids[0]).unwrap();
+        narrative.add_variant(scene_ids[2]).unwrap();
+        // Assert
+        assert_eq!(original_draft, narrative.draft(scene_ids[0]).unwrap());
     }
 }

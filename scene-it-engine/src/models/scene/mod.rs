@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 
 use serde::{Deserialize, Serialize};
 
@@ -80,6 +80,23 @@ impl Scene {
     pub fn active_variant(&self) -> Id<SceneVariant> {
         self.active_variant
     }
+
+    /// Adds `variant` to this scene, leaving the active variant unchanged.
+    ///
+    /// Returns `true` if the variant was added, or `false` if this scene
+    /// already has a variant with the same ID. Nothing changes in that case,
+    /// so an existing variant is never overwritten.
+    ///
+    /// Does not touch the scene's metadata. The narrative decides what a
+    /// change means and touches metadata itself.
+    pub fn add_variant(&mut self, variant: SceneVariant) -> bool {
+        if let Entry::Vacant(entry) = self.variants.entry(variant.id()) {
+            entry.insert(variant);
+            return true;
+        }
+
+        false
+    }
 }
 
 impl HasMetadata for Scene {
@@ -92,4 +109,34 @@ impl HasMetadata for Scene {
 }
 
 #[cfg(test)]
-mod tests {}
+mod tests {
+    use crate::models::{Scene, scene::SceneVariant};
+
+    #[test]
+    fn test_adding_a_variant_to_a_scene_works() {
+        // Arrange
+        let mut test_scene = Scene::new();
+        let variant = SceneVariant::new();
+        let variant_id = variant.id();
+        let original_active_variant = test_scene.active_variant();
+        // Act & Assert
+        assert!(test_scene.add_variant(variant));
+        assert!(test_scene.has_variant(&variant_id));
+        assert_eq!(test_scene.active_variant(), original_active_variant);
+        assert_eq!(test_scene.variants().len(), 2);
+    }
+
+    #[test]
+    fn test_a_duplicate_variant_id_is_refused() {
+        // Arrange
+        let mut test_scene = Scene::new();
+        let duplicate_variant = test_scene
+            .variants()
+            .get(&test_scene.active_variant())
+            .cloned()
+            .unwrap();
+        // Act & Assert
+        assert!(!test_scene.add_variant(duplicate_variant));
+        assert_eq!(test_scene.variants().len(), 1);
+    }
+}
