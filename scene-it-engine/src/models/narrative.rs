@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::models::{
     HasMetadata, Id, Scene,
-    scene::{DraftedScene, SceneVariant},
+    scene::{DraftedScene, SceneError, SceneVariant},
     scene_graph::{SceneGraph, SceneGraphError, SceneRemovalDetails, SuccessorUpdateDetails},
 };
 
@@ -43,7 +43,7 @@ pub enum NarrativeError {
     /// narrative's state is still trustworthy, so unlike
     /// [`NarrativeError::InconsistentState`], a consumer can simply retry. A
     /// retry generates a new ID.
-    SceneVariantAlreadyExists(Id<SceneVariant>),
+    VariantAlreadyExists(Id<SceneVariant>),
     /// The scene is already registered as a root entry point.
     RootAlreadyExists(Id<Scene>),
     /// The scene is not currently registered as a root entry point.
@@ -69,6 +69,23 @@ pub enum NarrativeError {
     },
     /// The scene has no chosen successor to clear.
     NoSuccessor(Id<Scene>),
+    /// The scene has no variant with this ID.
+    ///
+    /// Mapped from [`SceneError::UnknownVariant`].
+    UnknownVariant {
+        scene: Id<Scene>,
+        variant: Id<SceneVariant>,
+    },
+    /// `variant` is already the scene's active variant.
+    ///
+    /// Mapped from [`SceneError::VariantAlreadyActive`]. Like
+    /// [`NarrativeError::SuccessorAlreadySet`], it means the caller asked for
+    /// a change it believed was needed, so its view has diverged from the
+    /// engine.
+    VariantAlreadyActive {
+        scene: Id<Scene>,
+        variant: Id<SceneVariant>,
+    },
 }
 
 impl From<SceneGraphError> for NarrativeError {
@@ -79,6 +96,19 @@ impl From<SceneGraphError> for NarrativeError {
             SceneGraphError::UnknownScene(id) => NarrativeError::UnknownScene(id),
             SceneGraphError::InvalidMove { .. } | SceneGraphError::CycleDetected { .. } => {
                 NarrativeError::Graph(value)
+            }
+        }
+    }
+}
+
+impl From<SceneError> for NarrativeError {
+    fn from(value: SceneError) -> Self {
+        match value {
+            SceneError::UnknownVariant { scene, variant } => {
+                NarrativeError::UnknownVariant { scene, variant }
+            }
+            SceneError::VariantAlreadyActive { scene, variant } => {
+                NarrativeError::VariantAlreadyActive { scene, variant }
             }
         }
     }
@@ -129,9 +159,19 @@ pub enum NarrativeUpdate {
     ///
     /// The scene's active variant is unchanged, so drafts are unaffected
     /// until the writer chooses the new variant.
-    SceneVariantAdded {
+    VariantAdded {
         scene: Id<Scene>,
         variant: Id<SceneVariant>,
+    },
+    /// A different variant became `scene`'s active variant.
+    ///
+    /// Carries both the previous and current variant, so a consumer can
+    /// unmark the old one and mark the new one. Drafts that include `scene`
+    /// now use `current`.
+    ActiveVariantChanged {
+        scene: Id<Scene>,
+        current: Id<SceneVariant>,
+        previous: Id<SceneVariant>,
     },
 }
 
@@ -540,7 +580,7 @@ impl Narrative {
     /// Returns [`NarrativeError::UnknownScene`] if the scene is not in the
     /// narrative.
     ///
-    /// Returns [`NarrativeError::SceneVariantAlreadyExists`] if the generated
+    /// Returns [`NarrativeError::VariantAlreadyExists`] if the generated
     /// ID collides with an existing variant. Nothing is changed, and retrying
     /// is safe.
     ///
@@ -556,14 +596,58 @@ impl Narrative {
         let variant_id = variant.id();
 
         if !scene.add_variant(variant) {
-            return Err(NarrativeError::SceneVariantAlreadyExists(variant_id));
+            return Err(NarrativeError::VariantAlreadyExists(variant_id));
         }
 
         scene.touch();
 
-        Ok(NarrativeUpdate::SceneVariantAdded {
+        Ok(NarrativeUpdate::VariantAdded {
             scene: scene_id,
             variant: variant_id,
+        })
+    }
+
+    /// Makes `variant_id` the active variant of a scene.
+    ///
+    /// The scene's drafts use the new variant from now on. The previous
+    /// variant stays in the scene, so the writer can switch back. The
+    /// returned update carries both, so a consumer can show the change
+    /// without asking for the scene again.
+    ///
+    /// Only the scene bank changes. The scene graph is not involved.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NarrativeError::UnknownScene`] if the scene is not in the
+    /// narrative.
+    ///
+    /// Returns [`NarrativeError::UnknownVariant`] if the scene has no variant
+    /// with that ID.
+    ///
+    /// Returns [`NarrativeError::VariantAlreadyActive`] if `variant_id` is
+    /// already the active variant.
+    ///
+    /// # Side Effects
+    ///
+    /// Touches the scene's metadata. Nothing is touched if the request fails.
+    pub fn set_active_variant(
+        &mut self,
+        scene_id: Id<Scene>,
+        variant_id: Id<SceneVariant>,
+    ) -> Result<NarrativeUpdate, NarrativeError> {
+        let Some(scene) = self.scenes.get_mut(&scene_id) else {
+            return Err(NarrativeError::UnknownScene(scene_id));
+        };
+
+        let previous_active_variant = scene.active_variant();
+        scene.set_active_variant(variant_id)?;
+
+        scene.touch();
+
+        Ok(NarrativeUpdate::ActiveVariantChanged {
+            scene: scene_id,
+            current: variant_id,
+            previous: previous_active_variant,
         })
     }
 
@@ -590,6 +674,16 @@ mod tests {
     fn version_of(narrative: &Narrative, scene: Id<Scene>) -> u32 {
         let scene = narrative.scenes.get(&scene).unwrap();
         scene.metadata().version
+    }
+
+    fn add_second_variant(narrative: &mut Narrative, scene: Id<Scene>) -> Id<SceneVariant> {
+        match narrative
+            .add_variant(scene)
+            .expect("failed to add a second variant")
+        {
+            NarrativeUpdate::VariantAdded { variant, .. } => variant,
+            other => panic!("expected VariantAdded, got {other:?}"),
+        }
     }
 
     fn generate_narrative() -> (Narrative, Vec<Id<Scene>>) {
@@ -881,11 +975,11 @@ mod tests {
         let update = narrative.add_variant(scene_ids[0]).unwrap();
         // Assert
         let new_variant_id = match update {
-            NarrativeUpdate::SceneVariantAdded { scene, variant } => {
+            NarrativeUpdate::VariantAdded { scene, variant } => {
                 assert_eq!(scene, scene_ids[0]);
                 variant
             }
-            other => panic!("expected SceneVariantAdded, got {other:?}"),
+            other => panic!("expected VariantAdded, got {other:?}"),
         };
 
         let scene = narrative.scenes.get(&scene_ids[0]).unwrap();
@@ -932,5 +1026,137 @@ mod tests {
         narrative.add_variant(scene_ids[2]).unwrap();
         // Assert
         assert_eq!(original_draft, narrative.draft(scene_ids[0]).unwrap());
+    }
+
+    #[test]
+    fn test_setting_the_active_variant_returns_an_active_variant_changed_update() {
+        // Arrange
+        let (mut narrative, scene_ids) = generate_narrative();
+        let original_active = narrative
+            .scenes
+            .get(&scene_ids[0])
+            .unwrap()
+            .active_variant();
+        let new_variant = add_second_variant(&mut narrative, scene_ids[0]);
+        // Act
+        let res = narrative.set_active_variant(scene_ids[0], new_variant);
+        // Assert
+        assert_eq!(
+            res,
+            Ok(NarrativeUpdate::ActiveVariantChanged {
+                scene: scene_ids[0],
+                previous: original_active,
+                current: new_variant
+            })
+        );
+        assert_eq!(
+            narrative
+                .scenes
+                .get(&scene_ids[0])
+                .unwrap()
+                .active_variant(),
+            new_variant
+        );
+    }
+
+    #[test]
+    fn test_metadata_is_updated_when_the_active_variant_changes() {
+        // Arrange
+        let (mut narrative, scene_ids) = generate_narrative();
+        let new_variant = add_second_variant(&mut narrative, scene_ids[0]);
+        let version_before = version_of(&narrative, scene_ids[0]);
+        // Act
+        narrative
+            .set_active_variant(scene_ids[0], new_variant)
+            .expect("failed to set the new variant as active");
+        // Assert
+        assert_eq!(version_of(&narrative, scene_ids[0]), version_before + 1);
+    }
+
+    #[test]
+    fn test_a_failed_active_variant_change_does_not_update_metadata() {
+        // Arrange
+        let (mut narrative, scene_ids) = generate_narrative();
+        let original_active = narrative
+            .scenes
+            .get(&scene_ids[0])
+            .unwrap()
+            .active_variant();
+        let unknown_variant = SceneVariant::new().id();
+        let version_before = version_of(&narrative, scene_ids[0]);
+        // Act
+        let unknown_res = narrative.set_active_variant(scene_ids[0], unknown_variant);
+        let already_active_res = narrative.set_active_variant(scene_ids[0], original_active);
+        // Assert
+        assert!(unknown_res.is_err());
+        assert!(already_active_res.is_err());
+        assert_eq!(version_of(&narrative, scene_ids[0]), version_before);
+    }
+
+    #[test]
+    fn test_setting_the_active_variant_of_an_unknown_scene_returns_an_error() {
+        // Arrange
+        let (mut narrative, _) = generate_narrative();
+        let new_scene = Scene::new();
+        // Act
+        let res = narrative.set_active_variant(new_scene.id(), new_scene.active_variant());
+        // Assert
+        assert_eq!(res, Err(NarrativeError::UnknownScene(new_scene.id())));
+    }
+
+    #[test]
+    fn test_setting_an_unknown_variant_as_active_returns_an_error() {
+        // Arrange
+        let (mut narrative, scene_ids) = generate_narrative();
+        let unknown_variant = SceneVariant::new().id();
+        // Act
+        let res = narrative.set_active_variant(scene_ids[0], unknown_variant);
+        // Assert
+        assert_eq!(
+            res,
+            Err(NarrativeError::UnknownVariant {
+                scene: scene_ids[0],
+                variant: unknown_variant
+            })
+        );
+    }
+
+    #[test]
+    fn test_setting_the_already_active_variant_returns_an_error() {
+        // Arrange
+        let (mut narrative, scene_ids) = generate_narrative();
+        let original_active = narrative
+            .scenes
+            .get(&scene_ids[0])
+            .unwrap()
+            .active_variant();
+        // Act
+        let res = narrative.set_active_variant(scene_ids[0], original_active);
+        // Assert
+        assert_eq!(
+            res,
+            Err(NarrativeError::VariantAlreadyActive {
+                scene: scene_ids[0],
+                variant: original_active
+            })
+        );
+    }
+
+    #[test]
+    fn test_changing_the_active_variant_changes_only_that_scene_in_the_draft() {
+        // Arrange
+        let (mut narrative, scene_ids) = generate_narrative_with_draft_path();
+        let new_variant = add_second_variant(&mut narrative, scene_ids[1]);
+        let original_draft = narrative.draft(scene_ids[0]).unwrap();
+        // Act
+        narrative
+            .set_active_variant(scene_ids[1], new_variant)
+            .expect("failed to set scene B's new variant as active");
+        let new_draft = narrative.draft(scene_ids[0]).unwrap();
+        // Assert
+        assert_eq!(new_draft.len(), 3);
+        assert_eq!(new_draft[0], original_draft[0]);
+        assert_eq!(new_draft[1].variant_id(), new_variant);
+        assert_eq!(new_draft[2], original_draft[2]);
     }
 }

@@ -10,6 +10,24 @@ mod variant;
 pub use draft::DraftedScene;
 pub use variant::SceneVariant;
 
+/// Errors that can occur while changing a [`Scene`]'s variants.
+///
+/// Each variant carries the scene's own ID, so the narrative can report the
+/// error without adding context of its own.
+#[derive(Debug, Serialize, PartialEq)]
+pub enum SceneError {
+    /// `variant` is already the scene's active variant.
+    VariantAlreadyActive {
+        scene: Id<Scene>,
+        variant: Id<SceneVariant>,
+    },
+    /// The scene has no variant with this ID.
+    UnknownVariant {
+        scene: Id<Scene>,
+        variant: Id<SceneVariant>,
+    },
+}
+
 /// A beat in the story, holding one or more versions of how it is written.
 ///
 /// Each version is a [`SceneVariant`]. Keeping them together lets a writer try
@@ -97,6 +115,43 @@ impl Scene {
 
         false
     }
+
+    /// Makes `variant` the active variant, the one a draft uses.
+    ///
+    /// Does not return the previous active variant. A caller that needs it
+    /// reads [`Scene::active_variant`] before calling.
+    ///
+    /// Does not touch the scene's metadata. The narrative decides what a
+    /// change means and touches metadata itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::UnknownVariant`] if this scene has no variant
+    /// with that ID.
+    ///
+    /// Returns [`SceneError::VariantAlreadyActive`] if `variant` is already
+    /// the active variant.
+    ///
+    /// Nothing changes on either error.
+    pub fn set_active_variant(&mut self, variant: Id<SceneVariant>) -> Result<(), SceneError> {
+        if !self.variants.contains_key(&variant) {
+            return Err(SceneError::UnknownVariant {
+                scene: self.id,
+                variant,
+            });
+        }
+
+        if self.active_variant == variant {
+            return Err(SceneError::VariantAlreadyActive {
+                scene: self.id,
+                variant,
+            });
+        }
+
+        self.active_variant = variant;
+
+        Ok(())
+    }
 }
 
 impl HasMetadata for Scene {
@@ -110,7 +165,10 @@ impl HasMetadata for Scene {
 
 #[cfg(test)]
 mod tests {
-    use crate::models::{Scene, scene::SceneVariant};
+    use crate::models::{
+        Scene,
+        scene::{SceneError, SceneVariant},
+    };
 
     #[test]
     fn test_adding_a_variant_to_a_scene_works() {
@@ -138,5 +196,49 @@ mod tests {
         // Act & Assert
         assert!(!test_scene.add_variant(duplicate_variant));
         assert_eq!(test_scene.variants().len(), 1);
+    }
+
+    #[test]
+    fn test_swapping_a_variant_to_the_active_variant_works() {
+        // Arrange
+        let mut scene = Scene::new();
+        let new_active = SceneVariant::new();
+        let new_active_id = new_active.id();
+        // Act & Assert
+        assert!(scene.add_variant(new_active));
+        assert_eq!(scene.set_active_variant(new_active_id), Ok(()));
+        assert_eq!(scene.active_variant(), new_active_id);
+    }
+
+    #[test]
+    fn test_assigning_an_unknown_variant_as_active_variant_returns_an_error() {
+        // Arrange
+        let mut scene = Scene::new();
+        let new_variant = SceneVariant::new();
+        let original_active = scene.active_variant();
+        // Act & Assert
+        assert_eq!(
+            scene.set_active_variant(new_variant.id()),
+            Err(SceneError::UnknownVariant {
+                scene: scene.id(),
+                variant: new_variant.id()
+            })
+        );
+        assert_eq!(scene.active_variant(), original_active);
+    }
+
+    #[test]
+    fn test_reassigning_current_active_variant_as_active_variant_returns_an_error() {
+        // Arrange
+        let mut scene = Scene::new();
+        let current_active = scene.active_variant();
+        // Act & Assert
+        assert_eq!(
+            scene.set_active_variant(current_active),
+            Err(SceneError::VariantAlreadyActive {
+                scene: scene.id(),
+                variant: current_active
+            })
+        );
     }
 }
