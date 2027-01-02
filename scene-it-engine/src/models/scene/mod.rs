@@ -12,8 +12,8 @@ pub use variant::SceneVariant;
 
 /// Errors that can occur while changing a [`Scene`]'s variants.
 ///
-/// Each variant carries the scene's own ID, so the narrative can report the
-/// error without adding context of its own.
+/// Each error carries the IDs the narrative reports, so the narrative can map
+/// it without adding context of its own.
 #[derive(Debug, Serialize, PartialEq)]
 pub enum SceneError {
     /// `variant` is already the scene's active variant.
@@ -26,6 +26,10 @@ pub enum SceneError {
         scene: Id<Scene>,
         variant: Id<SceneVariant>,
     },
+    /// The scene already has a variant with this ID.
+    ///
+    /// The existing variant is left as it was, never overwritten.
+    VariantAlreadyExists(Id<SceneVariant>),
 }
 
 /// A beat in the story, holding one or more versions of how it is written.
@@ -101,19 +105,22 @@ impl Scene {
 
     /// Adds `variant` to this scene, leaving the active variant unchanged.
     ///
-    /// Returns `true` if the variant was added, or `false` if this scene
-    /// already has a variant with the same ID. Nothing changes in that case,
-    /// so an existing variant is never overwritten.
-    ///
     /// Does not touch the scene's metadata. The narrative decides what a
     /// change means and touches metadata itself.
-    pub fn add_variant(&mut self, variant: SceneVariant) -> bool {
-        if let Entry::Vacant(entry) = self.variants.entry(variant.id()) {
-            entry.insert(variant);
-            return true;
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::VariantAlreadyExists`] if this scene already has
+    /// a variant with the same ID. Nothing changes in that case, so an
+    /// existing variant is never overwritten.
+    pub fn add_variant(&mut self, variant: SceneVariant) -> Result<(), SceneError> {
+        match self.variants.entry(variant.id()) {
+            Entry::Vacant(entry) => {
+                entry.insert(variant);
+                Ok(())
+            }
+            Entry::Occupied(entry) => Err(SceneError::VariantAlreadyExists(*entry.key())),
         }
-
-        false
     }
 
     /// Makes `variant` the active variant, the one a draft uses.
@@ -152,6 +159,44 @@ impl Scene {
 
         Ok(())
     }
+
+    /// Copies `variant` into a new variant of this scene and returns the
+    /// copy's ID.
+    ///
+    /// What the copy keeps and what starts fresh is decided by
+    /// [`SceneVariant::duplicate`]. The original and the active variant are
+    /// both unchanged.
+    ///
+    /// Does not touch the scene's metadata. The narrative decides what a
+    /// change means and touches metadata itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::UnknownVariant`] if this scene has no variant
+    /// with that ID.
+    ///
+    /// Returns [`SceneError::VariantAlreadyExists`] if the copy's generated
+    /// ID is already in use, which should never happen in practice.
+    ///
+    /// Nothing changes on either error.
+    pub fn duplicate_variant(
+        &mut self,
+        variant: Id<SceneVariant>,
+    ) -> Result<Id<SceneVariant>, SceneError> {
+        let Some(original) = self.variants.get(&variant) else {
+            return Err(SceneError::UnknownVariant {
+                scene: self.id(),
+                variant,
+            });
+        };
+
+        let duplicate = original.duplicate();
+        let duplicate_id = duplicate.id();
+
+        self.add_variant(duplicate)?;
+
+        Ok(duplicate_id)
+    }
 }
 
 impl HasMetadata for Scene {
@@ -178,7 +223,7 @@ mod tests {
         let variant_id = variant.id();
         let original_active_variant = test_scene.active_variant();
         // Act & Assert
-        assert!(test_scene.add_variant(variant));
+        assert!(test_scene.add_variant(variant).is_ok());
         assert!(test_scene.has_variant(&variant_id));
         assert_eq!(test_scene.active_variant(), original_active_variant);
         assert_eq!(test_scene.variants().len(), 2);
@@ -193,8 +238,12 @@ mod tests {
             .get(&test_scene.active_variant())
             .cloned()
             .unwrap();
+        let duplicate_id = duplicate_variant.id();
         // Act & Assert
-        assert!(!test_scene.add_variant(duplicate_variant));
+        assert_eq!(
+            test_scene.add_variant(duplicate_variant),
+            Err(SceneError::VariantAlreadyExists(duplicate_id))
+        );
         assert_eq!(test_scene.variants().len(), 1);
     }
 
@@ -205,7 +254,7 @@ mod tests {
         let new_active = SceneVariant::new();
         let new_active_id = new_active.id();
         // Act & Assert
-        assert!(scene.add_variant(new_active));
+        assert!(scene.add_variant(new_active).is_ok());
         assert_eq!(scene.set_active_variant(new_active_id), Ok(()));
         assert_eq!(scene.active_variant(), new_active_id);
     }
@@ -238,6 +287,21 @@ mod tests {
             Err(SceneError::VariantAlreadyActive {
                 scene: scene.id(),
                 variant: current_active
+            })
+        );
+    }
+
+    #[test]
+    fn test_duplicating_an_unknown_variant_returns_an_error() {
+        // Arrange
+        let mut scene = Scene::new();
+        let new_variant = SceneVariant::new();
+        // Act & Assert
+        assert_eq!(
+            scene.duplicate_variant(new_variant.id()),
+            Err(SceneError::UnknownVariant {
+                scene: scene.id(),
+                variant: new_variant.id()
             })
         );
     }
