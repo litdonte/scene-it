@@ -37,9 +37,12 @@ pub enum NarrativeError {
     /// A newly created variant's ID is already used by another variant of the
     /// scene.
     ///
-    /// The narrative creates variant IDs itself, so a caller cannot cause
-    /// this. It means a freshly generated ID collided with an existing one,
-    /// which should never happen in practice. Nothing was changed and the
+    /// Mapped from [`SceneError::VariantAlreadyExists`]. Can occur when adding
+    /// or duplicating a variant.
+    ///
+    /// The engine creates variant IDs itself, so a caller cannot cause this.
+    /// It means a freshly generated ID collided with an existing one, which
+    /// should never happen in practice. Nothing was changed and the
     /// narrative's state is still trustworthy, so unlike
     /// [`NarrativeError::InconsistentState`], a consumer can simply retry. A
     /// retry generates a new ID.
@@ -110,6 +113,9 @@ impl From<SceneError> for NarrativeError {
             SceneError::VariantAlreadyActive { scene, variant } => {
                 NarrativeError::VariantAlreadyActive { scene, variant }
             }
+            SceneError::VariantAlreadyExists(variant) => {
+                NarrativeError::VariantAlreadyExists(variant)
+            }
         }
     }
 }
@@ -172,6 +178,15 @@ pub enum NarrativeUpdate {
         scene: Id<Scene>,
         current: Id<SceneVariant>,
         previous: Id<SceneVariant>,
+    },
+    /// One of `scene`'s variants was copied into a new variant.
+    ///
+    /// `variant` is the ID of the copy, not of the variant it was copied
+    /// from. The scene's active variant is unchanged, so drafts are
+    /// unaffected until the writer chooses the copy.
+    VariantDuplicated {
+        scene: Id<Scene>,
+        variant: Id<SceneVariant>,
     },
 }
 
@@ -595,9 +610,7 @@ impl Narrative {
         let variant = SceneVariant::new();
         let variant_id = variant.id();
 
-        if !scene.add_variant(variant) {
-            return Err(NarrativeError::VariantAlreadyExists(variant_id));
-        }
+        scene.add_variant(variant)?;
 
         scene.touch();
 
@@ -648,6 +661,52 @@ impl Narrative {
             scene: scene_id,
             current: variant_id,
             previous: previous_active_variant,
+        })
+    }
+
+    /// Copies one of a scene's variants into a new variant.
+    ///
+    /// The copy starts with the same heading, elements, and summary as
+    /// `variant_id`, but has its own ID and fresh metadata. The original is
+    /// unchanged, so the writer can edit the copy without risking it. The
+    /// returned update carries the copy's ID, which is how a caller learns it.
+    ///
+    /// The scene's active variant does not change, so existing drafts read
+    /// the same as before, even when the active variant is the one copied.
+    ///
+    /// Only the scene bank changes. The scene graph is not involved.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NarrativeError::UnknownScene`] if the scene is not in the
+    /// narrative.
+    ///
+    /// Returns [`NarrativeError::UnknownVariant`] if the scene has no variant
+    /// with that ID.
+    ///
+    /// Returns [`NarrativeError::VariantAlreadyExists`] if the copy's
+    /// generated ID collides with an existing variant. Nothing is changed,
+    /// and retrying is safe.
+    ///
+    /// # Side Effects
+    ///
+    /// Touches the scene's metadata. Nothing is touched if the request fails.
+    pub fn duplicate_variant(
+        &mut self,
+        scene_id: Id<Scene>,
+        variant_id: Id<SceneVariant>,
+    ) -> Result<NarrativeUpdate, NarrativeError> {
+        let Some(scene) = self.scenes.get_mut(&scene_id) else {
+            return Err(NarrativeError::UnknownScene(scene_id));
+        };
+
+        let duplicate_id = scene.duplicate_variant(variant_id)?;
+
+        scene.touch();
+
+        Ok(NarrativeUpdate::VariantDuplicated {
+            scene: scene_id,
+            variant: duplicate_id,
         })
     }
 
@@ -1158,5 +1217,116 @@ mod tests {
         assert_eq!(new_draft[0], original_draft[0]);
         assert_eq!(new_draft[1].variant_id(), new_variant);
         assert_eq!(new_draft[2], original_draft[2]);
+    }
+
+    #[test]
+    fn test_duplicating_a_variant_returns_a_variant_duplicated_update() {
+        // Arrange
+        let (mut narrative, scene_ids) = generate_narrative();
+        let source = narrative
+            .scenes
+            .get(&scene_ids[0])
+            .unwrap()
+            .active_variant();
+        // Act
+        let update = narrative
+            .duplicate_variant(scene_ids[0], source)
+            .expect("failed to duplicate the variant");
+        // Assert
+        let copy = match update {
+            NarrativeUpdate::VariantDuplicated { scene, variant } => {
+                assert_eq!(scene, scene_ids[0]);
+                variant
+            }
+            other => panic!("expected VariantDuplicated, got {other:?}"),
+        };
+
+        let scene = narrative.scenes.get(&scene_ids[0]).unwrap();
+        assert_eq!(scene.variants().len(), 2);
+        assert!(scene.has_variant(&copy));
+        assert_ne!(copy, source);
+    }
+
+    #[test]
+    fn test_duplicating_a_variant_leaves_the_active_and_source_variants_unchanged() {
+        // Arrange
+        let (mut narrative, scene_ids) = generate_narrative();
+        let scene = narrative.scenes.get(&scene_ids[0]).unwrap();
+        let source = scene.active_variant();
+        let source_before = scene.variants()[&source].clone();
+        // Act
+        narrative
+            .duplicate_variant(scene_ids[0], source)
+            .expect("failed to duplicate the variant");
+        // Assert
+        let scene = narrative.scenes.get(&scene_ids[0]).unwrap();
+        assert_eq!(scene.active_variant(), source);
+        assert_eq!(scene.variants()[&source], source_before);
+    }
+
+    #[test]
+    fn test_metadata_is_updated_when_a_variant_is_duplicated() {
+        // Arrange
+        let (mut narrative, scene_ids) = generate_narrative();
+        let source = narrative
+            .scenes
+            .get(&scene_ids[0])
+            .unwrap()
+            .active_variant();
+        let version_before = version_of(&narrative, scene_ids[0]);
+        // Act
+        narrative
+            .duplicate_variant(scene_ids[0], source)
+            .expect("failed to duplicate the variant");
+        // Assert
+        assert_eq!(version_of(&narrative, scene_ids[0]), version_before + 1);
+    }
+
+    #[test]
+    fn test_duplicating_an_unknown_variant_returns_an_error() {
+        // Arrange
+        let (mut narrative, scene_ids) = generate_narrative();
+        let unknown_variant = SceneVariant::new().id();
+        let version_before = version_of(&narrative, scene_ids[0]);
+        // Act
+        let res = narrative.duplicate_variant(scene_ids[0], unknown_variant);
+        // Assert
+        assert_eq!(
+            res,
+            Err(NarrativeError::UnknownVariant {
+                scene: scene_ids[0],
+                variant: unknown_variant
+            })
+        );
+        assert_eq!(version_of(&narrative, scene_ids[0]), version_before);
+    }
+
+    #[test]
+    fn test_duplicating_a_variant_of_an_unknown_scene_returns_an_error() {
+        // Arrange
+        let (mut narrative, _) = generate_narrative();
+        let new_scene = Scene::new();
+        // Act
+        let res = narrative.duplicate_variant(new_scene.id(), new_scene.active_variant());
+        // Assert
+        assert_eq!(res, Err(NarrativeError::UnknownScene(new_scene.id())));
+    }
+
+    #[test]
+    fn test_duplicating_a_variant_does_not_affect_draft_output() {
+        // Arrange
+        let (mut narrative, scene_ids) = generate_narrative_with_draft_path();
+        let source = narrative
+            .scenes
+            .get(&scene_ids[1])
+            .unwrap()
+            .active_variant();
+        let original_draft = narrative.draft(scene_ids[0]).unwrap();
+        // Act
+        narrative
+            .duplicate_variant(scene_ids[1], source)
+            .expect("failed to duplicate scene B's variant");
+        // Assert
+        assert_eq!(narrative.draft(scene_ids[0]).unwrap(), original_draft);
     }
 }
